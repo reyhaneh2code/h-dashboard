@@ -6,6 +6,7 @@ use App\Models\Person;
 use App\Models\Unit;
 use App\Models\User;
 use App\Services\Backup\BackupService;
+use App\Services\Backup\RestoreService;
 use App\Support\Backup\TableRegistry;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -14,6 +15,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Livewire\Livewire;
+use Spatie\Permission\PermissionRegistrar;
 use Tests\Support\Concerns\InteractsWithBackupFiles;
 use Tests\Support\Concerns\InteractsWithTestSetup;
 use Tests\TestCase;
@@ -118,10 +120,17 @@ test('a non admin cannot run the restore action', function () {
         (string) file_get_contents($archive->path)
     );
 
-    Livewire::actingAs($this->user)
+    // #2288: the admin role is re-checked in-component on every update, so
+    // mount as admin, stage the restore, then drop the role mid-session.
+    $component = Livewire::actingAs($this->admin)
         ->test('backup.index')
         ->set('backupFile', $file)
-        ->set('restoreTarget', 'users')
+        ->set('restoreTarget', 'users');
+
+    $this->admin->removeRole('admin');
+    app(PermissionRegistrar::class)->forgetCachedPermissions();
+
+    $component
         ->call('restoreBackup')
         ->assertForbidden();
 });
@@ -221,11 +230,11 @@ test('the warning about the users table is shown when users is the target', func
 
     Livewire::test('backup.index')
         ->set('restoreTarget', 'users')
-        ->assertSee('نقش‌ها، توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند');
+        ->assertSee('نقش‌ها و مجوزها، توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند و بازنمی‌گردند');
 
     Livewire::test('backup.index')
         ->set('restoreTarget', 'tickets')
-        ->assertDontSee('نقش‌ها، توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند');
+        ->assertDontSee('نقش‌ها و مجوزها، توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند و بازنمی‌گردند');
 });
 
 test('the users restore only runs after the warning was confirmed', function () {
@@ -274,6 +283,21 @@ test('the backup page shows the latest scheduled run status and failure', functi
     Livewire::test('backup.index')
         ->assertSee('ناموفق')
         ->assertSee('پوشهٔ بک‌آپ ساخته نشد');
+});
+
+test('the backup page shows a warning run with its message', function () {
+    BackupRun::create([
+        'status' => BackupRun::STATUS_WARNING,
+        'archive' => 'backup-full-20261201-020000-bbbbbbbb.zip',
+        'message' => '2 فایل پیوست گمشده یا نامعتبر در بک‌آپ رد شد؛ آرشیو ناقص است.',
+    ]);
+
+    $this->actingAs($this->admin);
+
+    Livewire::test('backup.index')
+        ->assertSee('هشدار')
+        ->assertSee('backup-full-20261201-020000-bbbbbbbb.zip')
+        ->assertSee('2 فایل پیوست گمشده');
 });
 
 test('non-admin does not see the backup menu item', function () {
@@ -382,4 +406,55 @@ test('#2047: restore with the correct password proceeds and a later restore prom
         ->set('restoreTarget', 'hardwares')
         ->call('restoreBackup')
         ->assertSet('showPasswordConfirmModal', true);
+});
+
+test('#2324: a restore refused because another restore is running shows a persian error and changes nothing', function () {
+    Hardware::factory()->create(['pc_name' => 'archived-row']);
+
+    $archive = app(BackupService::class)->exportTable('hardwares');
+    Hardware::factory()->create(['pc_name' => 'extra-row']);
+    $before = DB::table('hardwares')->count();
+
+    $file = UploadedFile::fake()->createWithContent(
+        'backup-hardwares.zip',
+        (string) file_get_contents($archive->path)
+    );
+
+    if (DB::connection()->getDriverName() !== 'pgsql') {
+        $this->markTestSkipped('PostgreSQL advisory locks are required for this test.');
+    }
+
+    config(['database.connections.pgsql_probe' => config('database.connections.pgsql')]);
+    DB::purge('pgsql_probe');
+    $probe = DB::connection('pgsql_probe');
+
+    try {
+        $probe->beginTransaction();
+        $probe->selectOne('SELECT pg_advisory_xact_lock(?) AS held', [RestoreService::RESTORE_LOCK_KEY]);
+
+        $component = Livewire::actingAs($this->admin)
+            ->test('backup.index')
+            ->set('backupFile', $file)
+            ->set('restoreTarget', 'hardwares')
+            ->set('confirmPassword', 'password')
+            ->call('restoreBackup')
+            ->assertHasNoErrors();
+
+        $expressions = array_column($component->effects['xjs'] ?? [], 'expression');
+        $messages = array_map(static function (string $expression): string {
+            $inner = json_decode(substr($expression, strlen('toast('), -1), true);
+
+            return (string) ($inner['toast']['title'] ?? '');
+        }, $expressions);
+
+        expect(implode(' | ', $messages))->toContain('بازگردانی دیگری');
+        expect(DB::table('hardwares')->count())->toBe($before);
+        expect($component->get('backupFile'))->not->toBeNull();
+    } finally {
+        if ($probe->transactionLevel() > 0) {
+            $probe->rollBack();
+        }
+
+        DB::purge('pgsql_probe');
+    }
 });

@@ -2,13 +2,16 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\HardwareWriteException;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\UnitScopedRequest;
 use App\Models\Hardware;
-use App\Models\Person;
 use App\Rules\PerPage;
+use App\Rules\StrictInteger;
 use App\Services\CacheInvalidationServiceInterface;
 use App\Services\HardwareBulkAuditWriter;
+use App\Services\HardwareWriteService;
+use App\Support\ApiError;
 use App\Support\HardwareAuditChange;
 use App\Support\HardwareRules;
 use App\Support\ScopeCacheKey;
@@ -34,8 +37,11 @@ class HardwareController extends Controller
 
     /**
      * Check if the given hardware record is within the user's accessible organizational scope.
+     *
+     * `$read` selects the API-audit status for an out-of-scope record: reads
+     * answer 404 (no existence disclosure), writes keep the historical 403.
      */
-    private function assertAccessible(UnitScopedRequest $request, Hardware $hardware): void
+    private function assertAccessible(UnitScopedRequest $request, Hardware $hardware, bool $read = false): void
     {
         $accessibleIds = $request->accessibleIds();
 
@@ -44,6 +50,11 @@ class HardwareController extends Controller
             : $hardware->person()->value('u_id');
 
         if (! $unitId || ! in_array($unitId, $accessibleIds)) {
+            if ($read) {
+                // #2287: out-of-scope reads are a generic 404 (no oracle).
+                abort(404);
+            }
+
             abort(403, 'Hardware record not accessible.');
         }
     }
@@ -74,8 +85,8 @@ class HardwareController extends Controller
             'comments' => $hardware->comments,
             'mark' => (bool) $hardware->mark,
             'clean_at' => $hardware->clean_at?->format('Y-m-d'),
-            'created_at' => $hardware->created_at?->toIso8601String(),
-            'updated_at' => $hardware->updated_at?->toIso8601String(),
+            'created_at' => $hardware->created_at?->toISOString(),
+            'updated_at' => $hardware->updated_at?->toISOString(),
             'person' => $hardware->relationLoaded('person') && $hardware->person ? [
                 'n_code' => $hardware->person->n_code,
                 'name' => trim($hardware->person->f_name.' '.$hardware->person->l_name),
@@ -86,6 +97,28 @@ class HardwareController extends Controller
 
     public function index(UnitScopedRequest $request): array
     {
+        // Issue #2152: `search[]=x` used to blow up inside the typed filter
+        // scopes (TypeError) and `sort_dir[]=x` inside strtolower(), both 500s.
+        // This is the same failure mode #1777 fixed on PersonController; the
+        // hardware list was missed. `sort_by` stays unvalidated on purpose: an
+        // unknown value already falls back to `id` and never reaches orderBy(),
+        // so rejecting it would be a contract change.
+        $request->validate([
+            'search' => ['sometimes', 'nullable', 'string'],
+            'type' => ['sometimes', 'nullable', 'string'],
+            'os' => ['sometimes', 'nullable', 'string'],
+            'cpu' => ['sometimes', 'nullable', 'string'],
+            'ram' => ['sometimes', 'nullable', 'string'],
+            'hdd' => ['sometimes', 'nullable', 'string'],
+            'shutdown' => ['sometimes', 'nullable', 'string'],
+            'net_type' => ['sometimes', 'nullable', 'string'],
+            'mark' => ['sometimes', 'nullable', 'string'],
+            'person' => ['sometimes', 'nullable', 'string'],
+            'unit' => ['sometimes', 'nullable', 'string'],
+            'semat' => ['sometimes', 'nullable', 'string'],
+            'sort_dir' => ['sometimes', 'nullable', 'string'],
+        ]);
+
         $accessibleIds = $request->accessibleIds();
 
         // Issue #1015: no SELECT DISTINCT here. The join key `persons.n_code` is
@@ -129,7 +162,9 @@ class HardwareController extends Controller
         // side; a negative `per_page` reaches `limit(-1)`, which the query builder
         // drops, so the SQL loses its LIMIT clause. 422 is the contract; the
         // `min()` stays as defence in depth.
-        $request->validate(['per_page' => ['sometimes', new PerPage(100)]]);
+        // #2293: `StrictInteger` rejects booleans/floats/decimal/exponent strings
+        // and arrays, matching the T4 contract on every `per_page` endpoint.
+        $request->validate(['per_page' => ['sometimes', new StrictInteger, new PerPage(100)]]);
         $perPage = min((int) $request->get('per_page', 10), 100);
 
         $paginator = $query->paginate($perPage);
@@ -160,13 +195,18 @@ class HardwareController extends Controller
     {
         $validated = $request->validate($this->hardwareValidationRules(required: true));
 
-        // Verify the person's unit is within the user's accessible scope
-        $person = Person::where('n_code', $validated['n_code'])->firstOrFail();
-        if (! in_array($person->u_id, $request->accessibleIds())) {
+        // #2274: lock the person row and re-check existence + scope inside the
+        // transaction. The validation `exists` rule is only a snapshot.
+        try {
+            $hardware = app(HardwareWriteService::class)->create($validated, $request->accessibleIds());
+        } catch (HardwareWriteException $e) {
+            if ($e->reason === HardwareWriteException::PERSON_MISSING) {
+                return response()->json(['message' => 'Person no longer exists.'], 422);
+            }
+
             return response()->json(['message' => 'Person not accessible.'], 403);
         }
 
-        $hardware = Hardware::create($validated);
         $hardware->load(['person:id,n_code,f_name,l_name,u_id', 'person.unit:id,name']);
 
         return response()->json([
@@ -177,7 +217,8 @@ class HardwareController extends Controller
 
     public function show(UnitScopedRequest $request, Hardware $hardware): JsonResponse
     {
-        $this->assertAccessible($request, $hardware);
+        // Read path: out-of-scope is a 404 (API audit).
+        $this->assertAccessible($request, $hardware, read: true);
 
         $hardware->load(['person:id,n_code,f_name,l_name,u_id', 'person.unit:id,name']);
 
@@ -193,15 +234,27 @@ class HardwareController extends Controller
 
         $validated = $request->validate($this->hardwareValidationRules(required: false, includeShutdown: true));
 
-        // Verify the new person's unit is within the user's accessible scope (if n_code is being changed)
-        if (isset($validated['n_code'])) {
-            $newPerson = Person::where('n_code', $validated['n_code'])->firstOrFail();
-            if (! in_array($newPerson->u_id, $request->accessibleIds())) {
-                return response()->json(['message' => 'Cannot assign hardware to a person in an inaccessible unit.'], 403);
+        // #2274: lock the hardware row and both person rows, then re-check
+        // existence + scope inside the transaction. The checks above are only
+        // snapshots; a concurrent delete/transfer must not leave an orphan.
+        try {
+            $hardware = app(HardwareWriteService::class)->update($hardware, $validated, $request->accessibleIds());
+        } catch (HardwareWriteException $e) {
+            if ($e->reason === HardwareWriteException::HARDWARE_MISSING) {
+                return ApiError::notFound();
             }
+
+            if ($e->forCurrentPerson) {
+                return response()->json(['message' => 'Hardware record not accessible.'], 403);
+            }
+
+            if ($e->reason === HardwareWriteException::PERSON_MISSING) {
+                return response()->json(['message' => 'Cannot assign hardware to a person that no longer exists.'], 422);
+            }
+
+            return response()->json(['message' => 'Cannot assign hardware to a person in an inaccessible unit.'], 403);
         }
 
-        $hardware->update($validated);
         $hardware->load(['person:id,n_code,f_name,l_name,u_id', 'person.unit:id,name']);
 
         return response()->json([
@@ -214,11 +267,27 @@ class HardwareController extends Controller
     {
         $this->assertAccessible($request, $hardware);
 
-        $hardware->delete();
+        // #2419: lock the hardware row and its current owner, then re-check
+        // scope inside the transaction. The check above is only a snapshot; a
+        // concurrent transfer/re-point must not delete a record that has left
+        // the caller's scope. The observer's `deleted` audit row now commits or
+        // rolls back atomically with the delete.
+        try {
+            app(HardwareWriteService::class)->delete($hardware, $request->accessibleIds());
+        } catch (HardwareWriteException $e) {
+            if ($e->reason === HardwareWriteException::HARDWARE_MISSING) {
+                return ApiError::notFound();
+            }
+
+            return response()->json(['message' => 'Hardware record not accessible.'], 403);
+        }
 
         return response()->json(['success' => true, 'message' => 'حذف شد']);
     }
 
+    /**
+     * @response array{success: true, data: array{total: int, by_type: array<string, int>, shutdown: int}}
+     */
     public function stats(UnitScopedRequest $request): JsonResponse
     {
         $accessibleIds = $request->accessibleIds();
@@ -265,7 +334,9 @@ class HardwareController extends Controller
 
         $validated = $request->validate([
             'ids' => 'required|array',
-            'ids.*' => 'integer|exists:hardwares,id',
+            // #2218: `StrictInteger` rejects JSON booleans (`true` used to
+            // pass `integer` as id 1) while keeping the #2192 422 shape.
+            'ids.*' => [new StrictInteger, 'exists:hardwares,id'],
             'mark' => 'required|boolean',
         ]);
 
@@ -278,33 +349,47 @@ class HardwareController extends Controller
 
         $accessibleIds = $request->accessibleIds();
 
-        // Single query: load accessible hardwares
-        $hardwares = Hardware::join('persons', 'hardwares.n_code', '=', 'persons.n_code')
-            ->whereIn('hardwares.id', $ids)
-            ->whereIn('persons.u_id', $accessibleIds)
-            ->select('hardwares.*')
-            ->get();
-
-        if ($hardwares->count() !== count($ids)) {
-            return response()->json(['message' => 'Some hardware records are not accessible.'], 403);
-        }
-
-        $accessibleHardwareIds = $hardwares->pluck('id')->toArray();
-
-        // #1670: the writer inserts one row per model it is handed — an empty diff
-        // still lands as `changes = null` — so unchanged rows must be filtered out
-        // here, before the mass update (which does not touch these instances).
-        $auditTargets = $hardwares
-            ->filter(fn (Hardware $hw): bool => $hw->mark !== $targetMark)
-            ->values();
-
         // Suppress individual audit entries during bulk operations
         request()->attributes->set('suppress_audit', true);
         try {
+            // #2303 (F-09): the preload, the scope check and the audit diff
+            // must be read under the same row lock as the update. Loading the
+            // rows outside the transaction left a stale snapshot between
+            // preload and write: a concurrent mark flip was overwritten with
+            // no audit row for the real change (the filter below dropped it
+            // as "unchanged"), and a person transferred out of scope in that
+            // window was still modified.
+            //
             // #1744: the mass update and its audit rows are one atomic unit — a
             // failed audit insert rolls the update back instead of leaving a
             // mutation with no trail. Order stays write → audit (#1362).
-            $count = DB::transaction(function () use ($accessibleHardwareIds, $targetMark, $auditTargets): int {
+            $count = DB::transaction(function () use ($ids, $accessibleIds, $targetMark): ?int {
+                // Single query: lock and load accessible hardwares. The join
+                // also locks the `persons` rows, so a concurrent unit transfer
+                // cannot move a target out of scope mid-transaction.
+                $hardwares = Hardware::join('persons', 'hardwares.n_code', '=', 'persons.n_code')
+                    ->whereIn('hardwares.id', $ids)
+                    ->whereIn('persons.u_id', $accessibleIds)
+                    ->select('hardwares.*')
+                    // #2344 (F9): deterministic lock order — overlapping
+                    // bulks must not acquire the same rows in planner order.
+                    ->orderBy('hardwares.id')
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($hardwares->count() !== count($ids)) {
+                    return null;
+                }
+
+                $accessibleHardwareIds = $hardwares->pluck('id')->toArray();
+
+                // #1670: the writer inserts one row per model it is handed — an empty diff
+                // still lands as `changes = null` — so unchanged rows must be filtered out
+                // here, before the mass update (which does not touch these instances).
+                $auditTargets = $hardwares
+                    ->filter(fn (Hardware $hw): bool => $hw->mark !== $targetMark)
+                    ->values();
+
                 // Single update query on the verified IDs
                 $count = Hardware::whereIn('id', $accessibleHardwareIds)
                     ->update(['mark' => $targetMark]);
@@ -327,6 +412,10 @@ class HardwareController extends Controller
             request()->attributes->remove('suppress_audit');
         }
 
+        if ($count === null) {
+            return response()->json(['message' => 'Some hardware records are not accessible.'], 403);
+        }
+
         // After the commit, synchronously — not inside the transaction and not
         // via `afterCommit()`: `flushStatsCache()` touches no database.
         app(CacheInvalidationServiceInterface::class)->batch(function () {
@@ -345,7 +434,8 @@ class HardwareController extends Controller
 
         $validated = $request->validate([
             'ids' => 'required|array',
-            'ids.*' => 'integer|exists:hardwares,id',
+            // #2218: see bulkMark() — a boolean id is a 422, never row 1.
+            'ids.*' => [new StrictInteger, 'exists:hardwares,id'],
         ]);
 
         // #1670: `whereIn` collapses duplicates, so the count check must compare
@@ -354,26 +444,35 @@ class HardwareController extends Controller
 
         $accessibleIds = $request->accessibleIds();
 
-        // Single query: load accessible hardwares
-        $hardwares = Hardware::join('persons', 'hardwares.n_code', '=', 'persons.n_code')
-            ->whereIn('hardwares.id', $ids)
-            ->whereIn('persons.u_id', $accessibleIds)
-            ->select('hardwares.*')
-            ->get();
-
-        if ($hardwares->count() !== count($ids)) {
-            return response()->json(['message' => 'Some hardware records are not accessible.'], 403);
-        }
-
-        $accessibleHardwareIds = $hardwares->pluck('id')->toArray();
-
         // Suppress individual audit entries during bulk operations
         request()->attributes->set('suppress_audit', true);
         try {
+            // #2303 (F-09): see bulkMark() — the preload, scope check and the
+            // deletion snapshot are read under the row lock inside the
+            // transaction, so a concurrent update cannot interleave between
+            // the snapshot and the delete and leave a stale deletion audit.
+            //
             // #1744: the mass delete and its audit rows are one atomic unit — a
             // failed audit insert rolls the delete back. Order stays delete →
             // audit (#1362).
-            $count = DB::transaction(function () use ($accessibleHardwareIds, $hardwares): int {
+            $count = DB::transaction(function () use ($ids, $accessibleIds): ?int {
+                // Single query: lock and load accessible hardwares. The join
+                // also locks the `persons` rows (scope cannot move mid-tx).
+                $hardwares = Hardware::join('persons', 'hardwares.n_code', '=', 'persons.n_code')
+                    ->whereIn('hardwares.id', $ids)
+                    ->whereIn('persons.u_id', $accessibleIds)
+                    ->select('hardwares.*')
+                    // #2344 (F9): deterministic lock order (see bulkMark()).
+                    ->orderBy('hardwares.id')
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($hardwares->count() !== count($ids)) {
+                    return null;
+                }
+
+                $accessibleHardwareIds = $hardwares->pluck('id')->toArray();
+
                 $count = Hardware::whereIn('id', $accessibleHardwareIds)->delete();
 
                 // #1362: write the bulk_delete audit only AFTER the delete succeeds. The
@@ -393,6 +492,10 @@ class HardwareController extends Controller
             });
         } finally {
             request()->attributes->remove('suppress_audit');
+        }
+
+        if ($count === null) {
+            return response()->json(['message' => 'Some hardware records are not accessible.'], 403);
         }
 
         // After the commit, synchronously — see bulkMark() for why.

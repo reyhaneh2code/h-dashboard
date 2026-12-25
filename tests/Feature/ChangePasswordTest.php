@@ -5,7 +5,9 @@ namespace Tests\Feature;
 use App\Models\User;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Auth\SessionGuard;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Session;
@@ -51,7 +53,10 @@ class ChangePasswordTest extends TestCase
 
         $store->put('login_web_'.sha1(SessionGuard::class), $user->id);
         $store->put('password_hash_web', $user->password);
-        $store->put('current_unit_id', $user->units()->first()->id);
+        $unitId = $user->units()->first()?->id;
+        if ($unitId !== null) {
+            $store->put('current_unit_id', $unitId);
+        }
         $store->put('_token', 'token-'.$id);
         $store->save();
 
@@ -148,6 +153,45 @@ class ChangePasswordTest extends TestCase
 
         $this->get('/dashboard')->assertRedirect('/login');
         $this->assertGuest();
+    }
+
+    // #2343: memberships removed (or a pre-assignment account) must still
+    // reach self-service password change; `/select-context` can never satisfy
+    // `unit_context` for a zero-unit account.
+    public function test_zero_unit_user_can_reach_change_password_page(): void
+    {
+        $user = User::factory()->create(['password' => Hash::make('password')]);
+        $this->assertSame(0, $user->units()->count());
+        $this->actingAs($user);
+
+        $this->get('/users/changepassword')
+            ->assertOk()
+            ->assertSee('تغییر رمز ورود به سیستم');
+    }
+
+    public function test_zero_unit_user_completes_password_change(): void
+    {
+        $user = User::factory()->create(['password' => Hash::make('password')]);
+        $user->createToken('test-token');
+
+        $deviceA = $this->craftAuthenticatedSession('deviceA', $user);
+        $deviceB = $this->craftAuthenticatedSession('deviceB', $user);
+
+        $this->getAsSession('/users/changepassword', $deviceB)->assertOk();
+
+        $this->changePasswordOverHttp($deviceB, 'password', 'new-password-123');
+
+        $user->refresh();
+        $this->assertTrue(Hash::check('new-password-123', $user->password));
+        $this->assertDatabaseCount('personal_access_tokens', 0);
+
+        $this->getAsSession('/users/changepassword', $deviceA)->assertRedirect('/login');
+        $this->getAsSession('/users/changepassword', $deviceB)->assertOk();
+    }
+
+    public function test_guest_is_redirected_from_change_password_page(): void
+    {
+        $this->get('/users/changepassword')->assertRedirect('/login');
     }
 
     public function test_change_password_page_loads(): void
@@ -476,5 +520,55 @@ class ChangePasswordTest extends TestCase
 
         $this->assertDatabaseHas('personal_access_tokens', ['id' => $tokenId]);
         $this->assertTrue(Hash::check('password', $user->fresh()->password));
+    }
+
+    /**
+     * #2251: the password write and token deletion are one atomic write.
+     * Inject a failure at the token DELETE inside the transaction and assert
+     * the password change rolled back with the token deletion — never a new
+     * password beside live tokens.
+     */
+    public function test_token_delete_failure_rolls_back_the_password_change(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit();
+        $this->actingAs($user);
+
+        $token = $user->createToken('test-token');
+        $tokenId = $token->accessToken->id;
+
+        $armed = true;
+
+        DB::listen(function (QueryExecuted $query) use (&$armed): void {
+            if (! $armed) {
+                return;
+            }
+
+            if (str_starts_with(strtolower(ltrim($query->sql)), 'delete')
+                && str_contains($query->sql, 'personal_access_tokens')) {
+                $armed = false;
+
+                throw new \RuntimeException('injected token-delete failure');
+            }
+        });
+
+        try {
+            try {
+                Livewire::test('auth.changepassword')
+                    ->set('currentPassword', 'password')
+                    ->set('newPassword', 'new-password-123')
+                    ->set('newPasswordConfirmation', 'new-password-123')
+                    ->call('changePassword');
+
+                $this->fail('The injected token-delete failure did not propagate.');
+            } catch (\RuntimeException $exception) {
+                $this->assertSame('injected token-delete failure', $exception->getMessage());
+            }
+        } finally {
+            $armed = false;
+        }
+
+        $this->assertTrue(Hash::check('password', $user->fresh()->password));
+        $this->assertFalse(Hash::check('new-password-123', $user->fresh()->password));
+        $this->assertDatabaseHas('personal_access_tokens', ['id' => $tokenId]);
     }
 }

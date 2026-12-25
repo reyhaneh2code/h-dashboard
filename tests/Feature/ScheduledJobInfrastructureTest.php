@@ -9,6 +9,7 @@ use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 covers(PruneStaleCache::class);
@@ -52,10 +53,14 @@ class ScheduledJobInfrastructureTest extends TestCase
 
         $commands = [];
         foreach ($events as $event) {
-            // Extract command name from full artisan command string
-            $commandParts = explode(' ', $event->command);
-            $commandName = end($commandParts);
-            $commands[] = $commandName;
+            // Extract the artisan command name, ignoring any leading php/artisan
+            // wrapper and trailing options (e.g. `queue:prune-failed --hours=168`).
+            $parts = preg_split('/\s+/', trim((string) $event->command)) ?: [];
+            $parts = array_map(fn ($part) => trim($part, "'\""), $parts);
+            $artisanIndex = array_search('artisan', $parts, true);
+            $commands[] = $artisanIndex !== false
+                ? ($parts[$artisanIndex + 1] ?? '')
+                : ($parts[0] ?? '');
         }
 
         $this->assertContains('cache:prune-stale', $commands);
@@ -65,8 +70,10 @@ class ScheduledJobInfrastructureTest extends TestCase
         $this->assertContains('backup:create', $commands);
         $this->assertContains('imports:prune-sheets', $commands);
         $this->assertContains('sanctum:prune-expired', $commands);
+        $this->assertContains('queue:prune-failed', $commands);
         $this->assertContains('reports:generate-daily', $commands);
         $this->assertContains('activity:prune-null-actor', $commands);
+        $this->assertContains('ops:check', $commands);
 
         // #2056: the daily backup creation time is part of the contract —
         // 02:00 keeps it clear of the 04:00/04:30 weekly jobs and 05:00 sweep.
@@ -84,6 +91,17 @@ class ScheduledJobInfrastructureTest extends TestCase
         $this->assertNotNull($prune, 'sanctum:prune-expired must be scheduled');
         $this->assertSame('30 5 * * *', $prune->expression);
 
+        // #2348: failed jobs keep a bounded 7-day (168h) retention window and
+        // are pruned daily at 05:45, after sanctum prune and before reports.
+        $failed = collect($events)->first(
+            fn ($event) => is_string($event->command) && str_contains($event->command, 'queue:prune-failed')
+        );
+        $this->assertNotNull($failed, 'queue:prune-failed must be scheduled');
+        $this->assertSame('45 5 * * *', $failed->expression);
+        $this->assertStringContainsString('--hours=168', $failed->command);
+        $this->assertTrue($failed->withoutOverlapping);
+        $this->assertSame(60, $failed->expiresAt);
+
         // zabbix:sync is now dispatched as SyncZabbixJob, not an artisan command
         $descriptions = array_map(fn ($event) => $event->description ?? '', $events);
         $this->assertContains(SyncZabbixJob::class, $descriptions);
@@ -93,6 +111,13 @@ class ScheduledJobInfrastructureTest extends TestCase
         // bypass the 12-month `data:archive` policy. Only the NULL-only sweep
         // command is scheduled.
         $this->assertNotContains(ArchiveActivityLogsJob::class, $descriptions);
+
+        // #2333: alert evaluation + scheduler heartbeat every five minutes.
+        $opsCheck = collect($events)->first(
+            fn ($event) => is_string($event->command) && str_contains($event->command, 'ops:check')
+        );
+        $this->assertNotNull($opsCheck, 'ops:check must be scheduled');
+        $this->assertSame('*/5 * * * *', $opsCheck->expression);
     }
 
     /**
@@ -107,9 +132,9 @@ class ScheduledJobInfrastructureTest extends TestCase
         $events = $this->app->make(Schedule::class)->events();
 
         $this->assertCount(
-            10,
+            12,
             $events,
-            'the schedule must keep exactly the ten registered items — zero means the wiring was dropped'
+            'the schedule must keep exactly the twelve registered items — zero means the wiring was dropped'
         );
     }
 
@@ -130,6 +155,11 @@ class ScheduledJobInfrastructureTest extends TestCase
             'activity:prune-null-actor' => 120,
             'sanctum:prune-expired' => 60,
             'backup:create' => 120,
+            'ops:check' => 5,
+            // #2345: reports:generate-daily and the every-5-minute Zabbix job
+            // used the default 1440-minute expiry, so a crashed run held its
+            // lock for 24h (skipping a day of reports / stopping Zabbix sync).
+            'reports:generate-daily' => 120,
         ];
 
         foreach ($expected as $command => $minutes) {
@@ -141,6 +171,14 @@ class ScheduledJobInfrastructureTest extends TestCase
             $this->assertTrue($event->withoutOverlapping, "{$command} must not overlap itself");
             $this->assertSame($minutes, $event->expiresAt, "{$command} must expire after {$minutes} minutes");
         }
+
+        $zabbix = collect($events)->first(
+            fn ($event) => ($event->description ?? null) === SyncZabbixJob::class
+        );
+
+        $this->assertNotNull($zabbix, SyncZabbixJob::class.' must stay in the schedule');
+        $this->assertTrue($zabbix->withoutOverlapping, 'SyncZabbixJob must not overlap itself');
+        $this->assertSame(10, $zabbix->expiresAt, 'SyncZabbixJob must expire after 10 minutes');
     }
 
     /**
@@ -193,5 +231,37 @@ class ScheduledJobInfrastructureTest extends TestCase
         $exitCode = Artisan::call('zabbix:sync');
         // Command runs but may fail due to missing Zabbix connection - that's OK
         $this->assertNotNull($exitCode);
+    }
+
+    /**
+     * #2348: the scheduled retention window is 168 hours (7 days). Only failed
+     * job rows older than that are pruned; recent failures stay inspectable.
+     */
+    public function test_queue_prune_failed_removes_only_rows_older_than_seven_days(): void
+    {
+        DB::table('failed_jobs')->insert([
+            [
+                'uuid' => 'stale-failed-job-uuid',
+                'connection' => 'redis',
+                'queue' => 'default',
+                'payload' => '{"displayName":"StaleJob"}',
+                'exception' => 'RuntimeException: stale',
+                'failed_at' => now()->subHours(169),
+            ],
+            [
+                'uuid' => 'recent-failed-job-uuid',
+                'connection' => 'redis',
+                'queue' => 'default',
+                'payload' => '{"displayName":"RecentJob"}',
+                'exception' => 'RuntimeException: recent',
+                'failed_at' => now()->subHours(167),
+            ],
+        ]);
+
+        $exitCode = Artisan::call('queue:prune-failed', ['--hours' => 168]);
+
+        $this->assertSame(0, $exitCode);
+        $this->assertDatabaseMissing('failed_jobs', ['uuid' => 'stale-failed-job-uuid']);
+        $this->assertDatabaseHas('failed_jobs', ['uuid' => 'recent-failed-job-uuid']);
     }
 }

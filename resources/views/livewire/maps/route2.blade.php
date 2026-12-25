@@ -4,6 +4,15 @@ use Livewire\Component;
 
 return new class extends Component
 {
+    /**
+     * Issue #2347 (F-7): route middleware runs only on the full page load, not
+     * on `/livewire/update`. `boot()` re-authorizes on mount AND hydrate.
+     */
+    public function boot(): void
+    {
+        $this->authorize('map');
+    }
+
     public bool $showHelpModal = false;
 
     public string $map_tile_template;
@@ -18,9 +27,11 @@ return new class extends Component
 
     public function mount(): void
     {
-        $this->map_tile_template = config('map.tile_url_template', 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png');
-        $this->routing_url = config('map.routing_url', 'http://127.0.0.1:5000');
-        $this->geocoding_url = config('map.geocoding_url', 'http://127.0.0.1:8088');
+        // #2194: all three URLs are composed in config/map.php from the shared
+        // Gateway; geocoding_url already carries the /nominatim prefix.
+        $this->map_tile_template = (string) config('map.tile_url_template');
+        $this->routing_url = (string) config('map.routing_url');
+        $this->geocoding_url = (string) config('map.geocoding_url');
     }
 
     public function swapPoints(): void

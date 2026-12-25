@@ -86,6 +86,56 @@ class HardwareBulkOperationsTest extends TestCase
         $this->assertDatabaseHas('hardwares', ['id' => $data['hardware'][2]->id, 'mark' => false]);
     }
 
+    /**
+     * #2192 pin: `ids.*` already carried `integer` before `exists` (pre-#2192
+     * safe), so a non-numeric id is a 422 — never the `22P02` 500 the unfixed
+     * FK rules produced.
+     */
+    public function test_bulk_mark_rejects_a_non_integer_id_with_422(): void
+    {
+        $data = $this->createUserWithHardware();
+        $this->actingAs($data['user']);
+
+        $this->postJson('/api/hardware/bulk-mark', [
+            'ids' => ['abc'],
+            'mark' => true,
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors('ids.0');
+    }
+
+    /**
+     * #2218: `integer` accepts a JSON `true` (`filter_var(true) === 1`), so
+     * `ids: [true]` selected hardware 1 instead of being rejected.
+     */
+    public function test_bulk_mark_rejects_a_boolean_id_with_422(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $hardware = Hardware::factory()->create(['id' => 1, 'n_code' => $user->n_code, 'mark' => false]);
+        $this->actingAs($user);
+
+        $this->postJson('/api/hardware/bulk-mark', [
+            'ids' => [true],
+            'mark' => true,
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors('ids.0');
+
+        $this->assertDatabaseHas('hardwares', ['id' => $hardware->id, 'mark' => false]);
+    }
+
+    public function test_bulk_delete_rejects_a_boolean_id_with_422(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $hardware = Hardware::factory()->create(['id' => 1, 'n_code' => $user->n_code]);
+        $this->actingAs($user);
+
+        $this->postJson('/api/hardware/bulk-delete', [
+            'ids' => [true],
+        ])->assertStatus(422)
+            ->assertJsonValidationErrors('ids.0');
+
+        $this->assertDatabaseHas('hardwares', ['id' => $hardware->id]);
+    }
+
     public function test_bulk_unmark_removes_mark(): void
     {
         $data = $this->createUserWithHardware();

@@ -6,7 +6,9 @@ use App\Models\Unit;
 use App\Rules\AccessibleTodo;
 use App\Rules\TicketTargetUnit;
 use App\Services\AccessService;
+use App\Services\TicketTransitionService;
 use App\Traits\PersianNormalizer;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
 use Livewire\Component;
 use Livewire\WithFileUploads;
@@ -17,6 +19,17 @@ new class extends Component
     use PersianNormalizer;
     use Toast;
     use WithFileUploads;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route gate
+     * (`role_or_permission:create_ticket`) does not run on `/livewire/update`,
+     * so `loadData()` stayed reachable after a mid-session revoke. `boot()`
+     * re-authorizes on mount AND hydrate, before every public method.
+     */
+    public function boot(): void
+    {
+        $this->authorize('create_ticket');
+    }
 
     public bool $showHelpModal = false;
 
@@ -204,6 +217,22 @@ new class extends Component
             }
 
             \Illuminate\Support\Facades\DB::transaction(function () use ($ticketCode, $storedFiles) {
+                // #2344 (F10): the adapter's TicketTargetUnit validation ran
+                // before this transaction. Lock the destination and re-apply
+                // the shared predicate, mirroring #2307 on forward, so a
+                // concurrent deactivation/capability toggle cannot commit in
+                // the window and route the ticket (plus todo and fan-out) into
+                // a unit that no longer receives tickets.
+                $targetUnit = TicketTransitionService::lockTargetUnit((int) $this->unit_id);
+
+                if ($targetUnit === null) {
+                    throw ValidationException::withMessages(['unit_id' => TicketTargetUnit::MISSING_REFUSAL]);
+                }
+
+                if (! TicketTargetUnit::isEligible($targetUnit)) {
+                    throw ValidationException::withMessages(['unit_id' => TicketTargetUnit::INELIGIBLE_REFUSAL]);
+                }
+
                 $ticket = Ticket::create([
                     'ticket_code' => $ticketCode,
                     'user_id' => auth()->id(),
@@ -337,9 +366,9 @@ new class extends Component
                 label="سطح فوریت"
                 icon="o-bolt"
                 :options="[
-                    ['id' => 'low', 'name' => 'عادی'],
-                    ['id' => 'normal', 'name' => 'متوسط'],
-                    ['id' => 'urgent', 'name' => 'فوری']
+                    ['id' => 'low', 'name' => Ticket::PRIORITY_LABELS['low']],
+                    ['id' => 'normal', 'name' => Ticket::PRIORITY_LABELS['normal']],
+                    ['id' => 'urgent', 'name' => Ticket::PRIORITY_LABELS['urgent']]
                 ]"
                 wire:model="priority" />
 

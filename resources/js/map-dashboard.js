@@ -35,6 +35,32 @@
  */
 
 import { ApiAuthError, apiFetch, isAuthFailed } from './api-fetch';
+import {
+  DISEASE_HEAT_ALPHA_FLOOR,
+  DISEASE_HEAT_ALPHA_GAMMA,
+  DISEASE_HEAT_GRADIENT,
+  DISEASE_HEAT_MAX_OPACITY,
+  DISEASE_HEAT_ZERO_COLOR,
+  DISEASE_NO_DATA_COLOR,
+  DISEASE_SUPPRESSED_COLOR,
+  buildRegionHeatLegendRows,
+  buildRegionHeatPoints,
+  buildUnitHeatLegendRows,
+  buildUnitHeatPoints,
+  diseaseColor,
+  geometryPolygons,
+  heatAlphaForRatio,
+  heatBlobRadius,
+  heatBlobStrength,
+  heatGradientColorAt,
+  heatMapThemeConfig,
+  heatZoomBucket,
+  heatZoomConfig,
+  numericOrNull,
+  regionHeatClass,
+  resolveMapTheme,
+  unitHeatWeight,
+} from './disease-heat';
 
 /** @param {AlpineStatic} Alpine */
 export function registerMapDashboard(Alpine) {
@@ -130,33 +156,106 @@ export function registerMapDashboard(Alpine) {
     let moveTimer = null;
     /** @type {any} */
     let diseasesPromise = null;
+    /** @type {Record<string, any>} */
+    let heatSurfaces = {};
+    /**
+     * Last rendered payload, kept so a zoomend can repaint the smooth heat
+     * surface without refetching data.
+     * @type {{ level: string, features: any[], meta: Record<string, any>, payloadKey: string } | null}
+     */
+    let lastHeatPayload = null;
+    /** @type {any} */
+    let heatRedrawTimer = null;
+    /** @type {Map<string, { points: any[] }>} */
+    const heatGridCache = new Map();
+    /** @type {MutationObserver | null} */
+    let themeObserver = null;
+    /** @type {MediaQueryList | null} */
+    let themeMediaQuery = null;
+    /** @type {((event: MediaQueryListEvent) => void) | null} */
+    let themeMediaListener = null;
+    /**
+     * Server-provided default period for the reset action (#2446).
+     * @type {{ monthFrom: string, monthTo: string } | null}
+     */
+    let defaultPeriod = null;
 
     // One definition of the region→unit boundary on the client. Mirrors
     // `DiseaseMapService::ZOOM_SWITCH`; `meta.zoom_switch` is authoritative
     // for the payload but this keeps the local branch from guessing.
     const DISEASE_ZOOM_SWITCH = 9;
-    // Quantile classes, light → dark. `class`/`meta.breaks` come from
-    // `/api/gis/disease-map` (#1245 decision ه) so the client never
-    // re-derives quantiles and cannot disagree with the server.
-    const DISEASE_COLORS = ['#ffffb2', '#fecc5c', '#fd8d3c', '#f03b20', '#bd0026'];
-    const DISEASE_NO_DATA_COLOR = '#9ca3af';
+
+    // Retired map-only theme preference (#2446). Removed on init so no
+    // independent setting survives (#2450); it is never read or written.
+    const RETIRED_MAP_THEME_STORAGE_KEY = 'disease-map-theme';
+
+    /**
+     * Create the Canvas heat-surface overlay for one disease pane. It sits
+     * below Leaflet's SVG renderer (created later when markers/polygons are
+     * added), so basemap boundaries and clickable popup targets stay on top.
+     * @param {any} leafletMap
+     * @param {string} paneName
+     * @param {string} level
+     */
+    function createHeatSurface(leafletMap, paneName, level) {
+      const pane = leafletMap.getPane(paneName);
+      const canvas = document.createElement('canvas');
+      canvas.className = 'disease-heat-surface';
+      canvas.dataset.heatLevel = level;
+      canvas.dataset.heatPoints = '0';
+      canvas.dataset.heatWeightTotal = '0';
+      canvas.dataset.heatMaxWeight = '0';
+      canvas.dataset.heatGradient = 'warm';
+      canvas.dataset.heatGradientStops = DISEASE_HEAT_GRADIENT.map((stop) => stop.color).join(',');
+      canvas.setAttribute('aria-hidden', 'true');
+      canvas.style.position = 'absolute';
+      canvas.style.left = '0';
+      canvas.style.top = '0';
+      canvas.style.pointerEvents = 'none';
+      canvas.style.display = 'block';
+
+      if (pane) pane.appendChild(canvas);
+
+      const field = document.createElement('canvas');
+
+      return { canvas, field, width: 0, height: 0 };
+    }
+
+    /**
+     * Trace a GeoJSON Polygon/MultiPolygon in container pixels. Used to clip
+     * a region heat blob to its own in-scope polygon.
+     * @param {CanvasRenderingContext2D} ctx
+     * @param {any} geometry
+     * @param {any} leafletMap
+     */
+    function traceGeometryPath(ctx, geometry, leafletMap) {
+      const polygons = geometryPolygons(geometry);
+
+      ctx.beginPath();
+
+      for (const rings of polygons) {
+        for (const ring of rings) {
+          ring.forEach(([lng, lat], index) => {
+            const point = leafletMap.latLngToContainerPoint([lat, lng]);
+
+            if (index === 0) ctx.moveTo(point.x, point.y);
+            else ctx.lineTo(point.x, point.y);
+          });
+          ctx.closePath();
+        }
+      }
+    }
 
     return {
-      activeLayers: ['units'],
-      /** @type {Record<string, string>} */
-      filters: {
-        hardware_type: '',
-        ticket_priority: '',
-        ticket_status: '',
-      },
-      stats: { units: 0, hardware: 0, open_tickets: 0 },
+      // #2432/#2433: `/map` is disease-only — no public GIS layers live here.
+      activeLayers: ['diseases'],
       /** @type {string | null} */
       currentBbox: null,
       apiBase: '',
       center: [0, 0],
       zoom: 8,
 
-      // Disease layer (#1246). `diseaseLevel` is 'region' | 'unit' | null.
+      // Disease layer (#1246, #2432). `diseaseLevel` is 'region' | 'unit' | null.
       /** @type {any[]} */
       diseases: [],
       /** @type {Record<string, any>} */
@@ -170,6 +269,28 @@ export function registerMapDashboard(Alpine) {
       diseaseLoading: false,
       diseaseRequestId: 0,
       diseasesLoading: null,
+      // #2432 — heatmap is the default view; choropleth stays selectable.
+      diseaseView: 'heatmap',
+      diseaseMonthFrom: '',
+      diseaseMonthTo: '',
+      diseasePeriodText: '',
+      scopeUnitId: '',
+      diseasePanelOpen: true,
+      diseaseLastKey: '',
+      /** @type {Record<string, any>} */
+      diseaseStats: { cases: 0, population: null, rate: null, suppressed: false },
+      diseaseStatsLoading: false,
+      diseaseStatsError: '',
+      diseaseStatsKey: '',
+      diseaseStatsRequestId: 0,
+      /** @type {any[]} */
+      diseaseTopAreas: [],
+      diseaseUnmappedLabel: '',
+      diseaseEmpty: false,
+      // #2446: neutral unit anchors can be hidden without hiding the heat surface.
+      diseaseMarkersVisible: true,
+      // #2450: resolved from the global app theme (`data-theme`), never stored.
+      mapTheme: 'light',
 
       init() {
         // Server values arrive on data-* attributes of the
@@ -184,17 +305,29 @@ export function registerMapDashboard(Alpine) {
         if (Number.isFinite(zoom)) this.zoom = zoom;
         this.disease.from = ds.diseaseFrom || '';
         this.disease.to = ds.diseaseTo || '';
+        this.diseaseMonthFrom = ds.diseaseMonthFrom || (this.disease.from ? this.disease.from.slice(0, 7) : '');
+        this.diseaseMonthTo = ds.diseaseMonthTo || (this.disease.to ? this.disease.to.slice(0, 7) : '');
+        this.scopeUnitId = ds.scopeUnitId || '';
+        defaultPeriod = {
+          monthFrom: this.diseaseMonthFrom,
+          monthTo: this.diseaseMonthTo,
+        };
+        this.diseasePanelOpen = window.innerWidth >= 768;
+        this.diseasePeriodText = this.monthRangeText();
+        this.initMapTheme();
+        const container = document.getElementById('map-container');
+
+        if (container) {
+          container.setAttribute('data-markers-visible', 'true');
+        }
 
         window.Alpine.store('map').onReady((readyMap) => {
           map = readyMap;
           map.setView(this.center, this.zoom);
 
           layerGroups = {
-            units: L.layerGroup().addTo(map),
-            hardware: L.layerGroup(),
-            tickets: L.layerGroup(),
-            // Never added to the map here: only when the layer is
-            // switched on. Cleared individually — see toggleLayer.
+            // #2432 disease-first: groups are added to the map in init when
+            // the disease layer is active; cleared individually on toggle.
             diseaseRegions: L.layerGroup(),
             diseaseUnits: L.layerGroup(),
           };
@@ -211,50 +344,145 @@ export function registerMapDashboard(Alpine) {
             pane.style.pointerEvents = 'none';
           });
 
-          map.on('moveend', () => this.onMapMove());
+          // #2436: continuous heat surface painted on the existing Leaflet
+          // map with plain Canvas. Appended before any marker/polygon SVG
+          // layer so boundaries and popup targets stay above it.
+          heatSurfaces = {
+            region: createHeatSurface(map, 'diseaseRegionPane', 'region'),
+            unit: createHeatSurface(map, 'diseaseUnitPane', 'unit'),
+          };
 
-          this.initDiseaseDatepickers();
-          this.onMapMove();
+          if (this.activeLayers.includes('diseases')) {
+            layerGroups.diseaseRegions.addTo(map);
+            if (this.diseaseMarkersVisible) layerGroups.diseaseUnits.addTo(map);
+          }
+
+          map.on('moveend', () => this.onMapMove());
+          map.on('zoomend', () => this.scheduleHeatRedraw(120));
+          map.on('resize', () => this.scheduleHeatRedraw(0));
+
+          // #2432: disease-first init — fetch the catalogue and run the first
+          // layer/stats pass without waiting for a delayed move timer.
+          this.loadDiseases();
+          this.refreshBbox();
+          this.loadLayers();
         });
       },
 
-      initDiseaseDatepickers() {
-        if (typeof jalaliDatepicker === 'undefined') return;
+      /**
+       * Follow the global app theme (`data-theme` on documentElement, set by
+       * the layout before Alpine) and observe live changes. Cleaned up in
+       * destroy() (#2446, #2450).
+       */
+      initMapTheme() {
+        // Drop the retired map-only preference so no independent setting
+        // survives and a previously stored value can never take effect.
+        try {
+          localStorage.removeItem(RETIRED_MAP_THEME_STORAGE_KEY);
+        } catch {
+          // Private mode / blocked storage must not break the map.
+        }
 
-        jalaliDatepicker.startWatch({
-          time: false,
-          hasSecond: false,
-          format: 'YYYY/MM/DD',
-          separatorChars: { date: '/', between: ' ', time: ':' },
+        // Resolve synchronously during init so the first painted state matches
+        // the app theme rather than flashing a default.
+        this.applyMapTheme();
+
+        themeObserver = new MutationObserver(() => {
+          this.applyMapTheme();
+        });
+        themeObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-theme', 'class'],
         });
 
-        [
-          ['disease_date_from', 'from'],
-          ['disease_date_to', 'to'],
-        ].forEach(([elementId, key]) => {
-          const input = document.getElementById(elementId);
+        if (typeof window.matchMedia === 'function') {
+          themeMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+          themeMediaListener = () => {
+            this.applyMapTheme();
+          };
 
-          // `wire:navigate` re-runs init against the same DOM node;
-          // rebinding would stack duplicate listeners.
-          if (!input || input.dataset.jdpBound === '1') return;
+          if (typeof themeMediaQuery.addEventListener === 'function') {
+            themeMediaQuery.addEventListener('change', themeMediaListener);
+          } else if (typeof themeMediaQuery.addListener === 'function') {
+            themeMediaQuery.addListener(themeMediaListener);
+          }
+        }
+      },
 
-          input.dataset.jdpBound = '1';
-          input.addEventListener('jdp:change', () => {
-            this.disease[key] = /** @type {HTMLInputElement} */ (input).value;
-            this.loadDiseaseLayer(true);
-          });
-        });
+      /** @returns {string} */
+      currentAppTheme() {
+        const attr = document.documentElement.getAttribute('data-theme');
+
+        return attr ? attr.trim() : '';
+      },
+
+      /** Resolve and apply the map theme from the global app theme (#2450). */
+      applyMapTheme() {
+        const prefersDark =
+          typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        const resolved = resolveMapTheme(this.currentAppTheme(), prefersDark);
+        const changed = this.mapTheme !== resolved;
+
+        this.mapTheme = resolved;
+
+        // `$el` inside handlers can be the clicked element, so resolve the
+        // map container by id for runtime theme switches too.
+        const root = /** @type {HTMLElement | null} */ (document.getElementById('map-container') || this.$el);
+
+        if (!root) return;
+
+        root.setAttribute('data-map-theme', resolved);
+
+        // Repaint the existing heat surface with the same cached payload so
+        // its theme metadata follows live without refetching or resetting.
+        if (changed && lastHeatPayload) {
+          this.scheduleHeatRedraw(0);
+        }
+      },
+
+      destroy() {
+        clearTimeout(moveTimer);
+        moveTimer = null;
+        clearTimeout(heatRedrawTimer);
+        heatRedrawTimer = null;
+
+        if (themeObserver) {
+          themeObserver.disconnect();
+          themeObserver = null;
+        }
+
+        if (themeMediaQuery && themeMediaListener) {
+          if (typeof themeMediaQuery.removeEventListener === 'function') {
+            themeMediaQuery.removeEventListener('change', themeMediaListener);
+          } else if (typeof themeMediaQuery.removeListener === 'function') {
+            themeMediaQuery.removeListener(themeMediaListener);
+          }
+        }
+
+        themeMediaQuery = null;
+        themeMediaListener = null;
+        heatGridCache.clear();
+        lastHeatPayload = null;
+      },
+
+      refreshBbox() {
+        if (!map) return;
+
+        const bounds = map.getBounds();
+        this.currentBbox = [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()].join(',');
       },
 
       onMapMove() {
         if (!map) return;
 
+        // #2436: repaint from the current payload shortly after the view
+        // settles; zoomend also schedules this, both debounced.
+        this.scheduleHeatRedraw(120);
+
         clearTimeout(moveTimer);
 
         moveTimer = setTimeout(() => {
-          const bounds = map.getBounds();
-          this.currentBbox = [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()].join(',');
-
+          this.refreshBbox();
           this.loadLayers();
         }, 300);
       },
@@ -263,40 +491,15 @@ export function registerMapDashboard(Alpine) {
         if (!this.currentBbox) return;
         // #1532: a 401/403 on any cookie-authenticated call is terminal for
         // the page — retrying cannot make Sanctum trust this host. The banner
-        // is the only UI; panning must not fire another six doomed requests.
+        // is the only UI; panning must not fire another doomed requests.
         if (isAuthFailed()) return;
 
-        const bbox = this.currentBbox;
-        // Same-origin fetch: the web session cookie authenticates every
-        // `/api/gis/*` call (#1399). `Accept: application/json` keeps an
-        // unauthenticated response a JSON 401 envelope rather than an
-        // HTML login redirect.
-        const headers = {
-          Accept: 'application/json',
-        };
-
-        if (this.activeLayers.includes('units')) {
-          this.fetchAndRender(`${this.apiBase}/units?bbox=${bbox}`, layerGroups.units, 'unit', headers);
-        }
-        if (this.activeLayers.includes('hardware')) {
-          let url = `${this.apiBase}/hardware?bbox=${bbox}`;
-          if (this.filters.hardware_type) url += `&type=${this.filters.hardware_type}`;
-          this.fetchAndRender(url, layerGroups.hardware, 'hardware', headers);
-        }
-        if (this.activeLayers.includes('tickets')) {
-          let url = `${this.apiBase}/tickets?bbox=${bbox}`;
-          if (this.filters.ticket_priority) url += `&priority=${this.filters.ticket_priority}`;
-          if (this.filters.ticket_status) url += `&status=${this.filters.ticket_status}`;
-          this.fetchAndRender(url, layerGroups.tickets, 'ticket', headers);
-        }
-        // #1246: after the point layers, before the stats refresh. The
-        // disease layer decides region/unit from the current zoom.
+        // #2432/#2433: this page only loads the disease layer and its
+        // suppression-safe summary; the public GIS layers live elsewhere.
         if (this.activeLayers.includes('diseases')) {
           this.loadDiseaseLayer();
+          this.loadDiseaseStats();
         }
-
-        // Load stats
-        this.fetchStats(bbox, headers);
       },
 
       apiHeaders() {
@@ -337,6 +540,7 @@ export function registerMapDashboard(Alpine) {
             if (!this.disease.id) {
               this.disease.id = this.diseases[0].id;
               this.loadDiseaseLayer(true);
+              this.loadDiseaseStats(true);
             }
           } catch (/** @type {any} */ error) {
             // #1532: the shared banner owns the auth message; no per-layer
@@ -357,27 +561,40 @@ export function registerMapDashboard(Alpine) {
         if (!this.disease.id) return;
         if (isAuthFailed()) return;
 
-        const level = map.getZoom() >= DISEASE_ZOOM_SWITCH ? 'unit' : 'region';
+        const mapZoom = Math.round(map.getZoom());
+        const zoomLevel = mapZoom >= DISEASE_ZOOM_SWITCH ? 'unit' : 'region';
+        // #2432: choropleth is region-only; selecting it forces a region
+        // payload even while the map is zoomed into unit markers.
+        const level = this.diseaseView === 'choropleth' ? 'region' : zoomLevel;
 
-        // Region payloads are not bbox-filtered, so panning cannot
-        // change the answer: refetch only on an explicit change
-        // (disease/period/toggle). Unit mode refetches on every
-        // `moveend` because its bbox did change.
-        if (level === 'region' && this.diseaseLevel === 'region' && !force) return;
-
-        const requestId = ++this.diseaseRequestId;
-        this.diseaseLoading = true;
+        // #2436: the server only branches on `zoom >= ZOOM_SWITCH`; sending a
+        // constant region zoom removes duplicate requests on sub-threshold
+        // zoom changes (e.g. 5 → 6 → 7 → 8 all map to the same query key).
+        const requestZoom = level === 'region' ? DISEASE_ZOOM_SWITCH - 1 : mapZoom;
 
         const params = new URLSearchParams({
           disease: this.disease.id,
           from: this.disease.from,
           to: this.disease.to,
-          zoom: String(Math.round(map.getZoom())),
+          zoom: String(requestZoom),
         });
+
+        if (this.scopeUnitId) params.set('unit_id', String(this.scopeUnitId));
 
         // No `bbox` in region mode on purpose: the quantile must be
         // computed over every visible region, not just the viewport.
         if (level === 'unit' && this.currentBbox) params.set('bbox', this.currentBbox);
+
+        const requestKey = `${params.toString()}|view:${this.diseaseView}`;
+
+        // Avoid duplicate requests for the same effective query (init + the
+        // first moveend pass, or a region pan that does not change data).
+        if (!force && requestKey === this.diseaseLastKey) return;
+
+        this.diseaseLastKey = requestKey;
+        const requestId = ++this.diseaseRequestId;
+        this.diseaseLoading = true;
+        this.diseaseEmpty = false;
 
         try {
           const response = await apiFetch(`${this.apiBase}/disease-map?${params}`, {
@@ -403,7 +620,7 @@ export function registerMapDashboard(Alpine) {
           }
 
           this.diseaseError = '';
-          this.applyDiseaseLevel(level, data.features, data.meta || {});
+          this.applyDiseaseLevel(level, data.features, data.meta || {}, requestKey);
         } catch (/** @type {any} */ error) {
           if (requestId !== this.diseaseRequestId) return;
 
@@ -411,6 +628,7 @@ export function registerMapDashboard(Alpine) {
           // error — it must not also paint `diseaseError`.
           if (error instanceof ApiAuthError) return;
 
+          this.diseaseLastKey = '';
           // Keep the previous level on screen: a failed refresh must
           // not blank the map.
           this.diseaseError = error.message.startsWith('disease-map')
@@ -419,6 +637,332 @@ export function registerMapDashboard(Alpine) {
         } finally {
           if (requestId === this.diseaseRequestId) this.diseaseLoading = false;
         }
+      },
+
+      /**
+       * Summary totals from `/api/gis/disease-stats` (#2432). Respects
+       * suppression (`cases: null` + `suppressed: true` → hidden summary —
+       * primary small cells or a complementary-suppressed total, #2433),
+       * never converts null to zero, and carries the same org scope filter.
+       * @param {boolean} [force]
+       */
+      async loadDiseaseStats(force = false) {
+        if (!this.activeLayers.includes('diseases')) return;
+        if (!this.disease.id) return;
+        if (isAuthFailed()) return;
+
+        const params = new URLSearchParams({
+          disease: this.disease.id,
+          from: this.disease.from,
+          to: this.disease.to,
+        });
+
+        if (this.scopeUnitId) params.set('unit_id', String(this.scopeUnitId));
+
+        const requestKey = params.toString();
+
+        if (!force && requestKey === this.diseaseStatsKey) return;
+
+        this.diseaseStatsKey = requestKey;
+        const requestId = ++this.diseaseStatsRequestId;
+        this.diseaseStatsLoading = true;
+        this.diseaseStatsError = '';
+
+        try {
+          const response = await apiFetch(`${this.apiBase}/disease-stats?${params}`, {
+            headers: this.apiHeaders(),
+          });
+          if (!response.ok) throw new Error(`disease-stats ${response.status}`);
+
+          const data = await response.json();
+
+          if (requestId !== this.diseaseStatsRequestId) return;
+
+          if (!data || typeof data !== 'object') {
+            throw new Error('قرارداد خلاصه آماری بیماری نامعتبر است.');
+          }
+
+          this.diseaseStats = {
+            cases: data.cases ?? null,
+            population: data.population ?? null,
+            rate: data.rate ?? null,
+            suppressed: data.suppressed === true,
+          };
+        } catch (/** @type {any} */ error) {
+          if (requestId !== this.diseaseStatsRequestId) return;
+          if (error instanceof ApiAuthError) return;
+
+          this.diseaseStatsKey = '';
+          this.diseaseStatsError = error.message.startsWith('disease-stats')
+            ? 'بارگذاری خلاصه آماری ناموفق بود.'
+            : error.message;
+        } finally {
+          if (requestId === this.diseaseStatsRequestId) this.diseaseStatsLoading = false;
+        }
+      },
+
+      monthRangeText() {
+        if (!this.diseaseMonthFrom || !this.diseaseMonthTo) return '';
+
+        return `بازه: ${this.diseaseMonthFrom} تا ${this.diseaseMonthTo} (ماه کامل جلالی)`;
+      },
+
+      toggleDiseasePanel() {
+        this.diseasePanelOpen = !this.diseasePanelOpen;
+      },
+
+      /** @param {string} view */
+      setDiseaseView(view) {
+        if (this.diseaseView === view) return;
+
+        this.diseaseView = view;
+        this.onDiseaseViewChange();
+      },
+
+      diseaseLegendHint() {
+        if (this.diseaseLevel === 'unit') {
+          return 'شدت نسبی موارد گزارش‌شده — تراکم گزارش‌شده در مرکز واحدها، نه گسترش واقعی بیماری';
+        }
+
+        return 'نرخ در هر ۱۰٬۰۰۰ نفر — تراکم گزارش‌شده در مرکز مناطق، نه گسترش واقعی بیماری';
+      },
+
+      /**
+       * Read a select's current value straight from the DOM. Alpine may run a
+       * `@change` handler before an `x-model` directive has flushed its update
+       * (#2444), so handlers must not trust stale reactive state alone.
+       * @param {string} id
+       * @returns {string | null}
+       */
+      selectValue(id) {
+        const element = document.getElementById(id);
+
+        if (!element || !('value' in element)) return null;
+
+        return String(/** @type {HTMLSelectElement} */ (element).value);
+      },
+
+      /**
+       * Empty disease selection: remove every trace of the previous payload
+       * (layer, heat surfaces, legend, extras and stats) instead of leaving a
+       * stale map behind. Discards in-flight responses by bumping request ids.
+       */
+      clearDiseaseLayer() {
+        clearTimeout(heatRedrawTimer);
+        heatRedrawTimer = null;
+        heatGridCache.clear();
+        lastHeatPayload = null;
+
+        this.diseaseRequestId += 1;
+        this.diseaseStatsRequestId += 1;
+
+        layerGroups.diseaseRegions?.clearLayers();
+        layerGroups.diseaseUnits?.clearLayers();
+
+        this.clearHeatSurface('region');
+        this.clearHeatSurface('unit');
+
+        this.diseaseLevel = null;
+        this.diseaseLegend = [];
+        this.diseaseBreaks = [];
+        this.diseaseError = '';
+        this.diseaseEmpty = false;
+        this.diseaseLoading = false;
+        this.diseaseLastKey = '';
+        this.diseaseTopAreas = [];
+        this.diseaseUnmappedLabel = '';
+        this.diseaseStatsLoading = false;
+        this.diseaseStatsError = '';
+        this.diseaseStatsKey = '';
+        this.diseaseStats = { cases: 0, population: null, rate: null, suppressed: false };
+      },
+
+      onDiseaseChange() {
+        const value = this.selectValue('disease-select');
+
+        if (value !== null) {
+          this.disease.id = value === '' ? null : Number(value);
+        }
+
+        this.diseaseTopAreas = [];
+
+        if (!this.disease.id) {
+          this.clearDiseaseLayer();
+
+          return;
+        }
+
+        this.loadDiseaseLayer(true);
+        this.loadDiseaseStats(true);
+      },
+
+      onDiseaseViewChange() {
+        this.diseaseLastKey = '';
+        this.loadDiseaseLayer(true);
+      },
+
+      onDiseasePeriodChange() {
+        const fromValue = this.selectValue('disease_month_from');
+        const toValue = this.selectValue('disease_month_to');
+
+        if (fromValue !== null) this.diseaseMonthFrom = fromValue;
+        if (toValue !== null) this.diseaseMonthTo = toValue;
+
+        if (!this.diseaseMonthFrom || !this.diseaseMonthTo) return;
+
+        if (this.diseaseMonthFrom > this.diseaseMonthTo) {
+          this.diseaseError = 'ماه شروع نباید بعد از ماه پایان باشد.';
+          return;
+        }
+
+        this.diseaseError = '';
+        // The server snaps every bound to its full Jalali month (#2431);
+        // day 01 is valid for every month and the response reflects the
+        // whole selected months.
+        this.disease.from = `${this.diseaseMonthFrom}/01`;
+        this.disease.to = `${this.diseaseMonthTo}/01`;
+        this.diseasePeriodText = this.monthRangeText();
+        this.loadDiseaseLayer(true);
+        this.loadDiseaseStats(true);
+      },
+
+      onScopeChange() {
+        const value = this.selectValue('disease-scope');
+
+        if (value !== null) this.scopeUnitId = value;
+
+        this.diseaseTopAreas = [];
+        this.loadDiseaseLayer(true);
+        this.loadDiseaseStats(true);
+      },
+
+      /** @returns {string} */
+      activeDiseaseLabel() {
+        const id = Number(this.disease.id);
+
+        if (!Number.isFinite(id)) return '';
+
+        const match = this.diseases.find((item) => Number(item?.id) === id);
+
+        return match?.name_fa ?? '';
+      },
+
+      /** @returns {string} */
+      activeScopeLabel() {
+        const element = document.getElementById('disease-scope');
+
+        if (!element || !('selectedOptions' in element)) return '';
+
+        const select = /** @type {HTMLSelectElement} */ (element);
+        const option = select.selectedOptions?.[0];
+
+        return option ? option.textContent.trim() : '';
+      },
+
+      /** Reset every disease filter to the page defaults (#2446). */
+      resetDiseaseFilters() {
+        const firstDisease = this.diseases.length > 0 ? this.diseases[0].id : null;
+        const defaultFrom = defaultPeriod?.monthFrom || this.diseaseMonthFrom;
+        const defaultTo = defaultPeriod?.monthTo || this.diseaseMonthTo;
+        const diseaseSelect = /** @type {HTMLSelectElement | null} */ (document.getElementById('disease-select'));
+        const monthFromSelect = /** @type {HTMLSelectElement | null} */ (document.getElementById('disease_month_from'));
+        const monthToSelect = /** @type {HTMLSelectElement | null} */ (document.getElementById('disease_month_to'));
+        const scopeSelect = /** @type {HTMLSelectElement | null} */ (document.getElementById('disease-scope'));
+
+        if (diseaseSelect) diseaseSelect.value = firstDisease === null ? '' : String(firstDisease);
+        if (monthFromSelect) monthFromSelect.value = defaultFrom;
+        if (monthToSelect) monthToSelect.value = defaultTo;
+        if (scopeSelect) scopeSelect.value = '';
+
+        this.disease.id = firstDisease === null ? null : Number(firstDisease);
+        this.diseaseMonthFrom = defaultFrom;
+        this.diseaseMonthTo = defaultTo;
+
+        if (defaultFrom && defaultTo) {
+          this.disease.from = `${defaultFrom}/01`;
+          this.disease.to = `${defaultTo}/01`;
+        }
+
+        this.scopeUnitId = '';
+        this.diseaseView = 'heatmap';
+        this.diseaseTopAreas = [];
+        this.diseaseError = '';
+        this.diseaseEmpty = false;
+        this.diseasePeriodText = this.monthRangeText();
+
+        if (!this.disease.id) {
+          this.clearDiseaseLayer();
+
+          return;
+        }
+
+        this.diseaseLastKey = '';
+        this.diseaseStatsKey = '';
+        this.loadDiseaseLayer(true);
+        this.loadDiseaseStats(true);
+      },
+
+      /** Toggle the neutral unit anchor markers without touching the heat surface (#2446). */
+      toggleDiseaseMarkers() {
+        this.setDiseaseMarkersVisible(!this.diseaseMarkersVisible);
+      },
+
+      /** @param {boolean} visible */
+      setDiseaseMarkersVisible(visible) {
+        this.diseaseMarkersVisible = visible;
+
+        const root = document.getElementById('map-container');
+
+        if (root) {
+          root.setAttribute('data-markers-visible', visible ? 'true' : 'false');
+        }
+
+        if (!map || !layerGroups.diseaseUnits) return;
+
+        if (visible && this.activeLayers.includes('diseases')) {
+          layerGroups.diseaseUnits.addTo(map);
+        } else if (!visible) {
+          map.removeLayer(layerGroups.diseaseUnits);
+        }
+      },
+
+      /** Retry the layer/stats request after an error (#2446). */
+      retryDiseaseLayer() {
+        this.diseaseError = '';
+        this.diseaseEmpty = false;
+
+        if (!this.disease.id) {
+          this.loadDiseases();
+
+          return;
+        }
+
+        this.diseaseLastKey = '';
+        this.diseaseStatsKey = '';
+        this.loadDiseaseLayer(true);
+        this.loadDiseaseStats(true);
+      },
+
+      diseaseStatsCasesLabel() {
+        if (this.diseaseStatsLoading) return '…';
+        if (this.diseaseStats.suppressed === true || this.diseaseStats.cases == null) return 'پنهان شده';
+
+        return this.fa(Number(this.diseaseStats.cases), 0);
+      },
+
+      diseaseStatsPopulationLabel() {
+        if (this.diseaseStatsLoading) return '…';
+        if (this.diseaseStats.population == null) return '—';
+
+        return this.fa(Number(this.diseaseStats.population), 0);
+      },
+
+      diseaseStatsRateLabel() {
+        if (this.diseaseStatsLoading) return '…';
+        if (this.diseaseStats.suppressed === true) return 'پنهان شده';
+        if (this.diseaseStats.rate == null) return '—';
+
+        return this.fa(Number(this.diseaseStats.rate), 1);
       },
 
       /**
@@ -437,8 +981,9 @@ export function registerMapDashboard(Alpine) {
        * @param {any} level
        * @param {any[]} features
        * @param {Record<string, any>} meta
+       * @param {string} [payloadKey]
        */
-      applyDiseaseLevel(level, features, meta) {
+      applyDiseaseLevel(level, features, meta, payloadKey = '') {
         const isUnit = level === 'unit';
         const targetGroup = isUnit ? layerGroups.diseaseUnits : layerGroups.diseaseRegions;
         const sourceGroup = isUnit ? layerGroups.diseaseRegions : layerGroups.diseaseUnits;
@@ -448,8 +993,18 @@ export function registerMapDashboard(Alpine) {
         const levelChanged = this.diseaseLevel !== level;
 
         targetGroup.clearLayers();
-        this.renderDiseaseFeatures(features, level, meta);
+        this.renderDiseaseFeatures(features, level, meta, payloadKey);
         this.diseaseLevel = level;
+        // #2446: features can exist while every cell is suppressed/exact zero;
+        // show the explicit empty state whenever no cell carries heat weight.
+        this.diseaseEmpty =
+          level === 'unit'
+            ? !features.some((feature) => {
+                const weight = unitHeatWeight(feature?.properties ?? {});
+
+                return weight !== null && weight > 0;
+              })
+            : !features.some((feature) => regionHeatClass(feature?.properties ?? {}, meta) !== null);
 
         if (!map) return;
 
@@ -483,48 +1038,326 @@ export function registerMapDashboard(Alpine) {
       },
 
       /**
-       * @param {any[]} features
-       * @param {any} level
-       * @param {Record<string, any>} meta
+       * Debounced repaint of the current heat surface after a zoom/pan. The
+       * grid/point computation is cached by (payload key, zoom bucket), so
+       * repeated zoom and panel toggles do not recompute it (#2436).
+       * @param {number} [delay]
        */
-      renderDiseaseFeatures(features, level, meta) {
+      scheduleHeatRedraw(delay = 120) {
+        clearTimeout(heatRedrawTimer);
+
+        heatRedrawTimer = setTimeout(() => {
+          heatRedrawTimer = null;
+
+          if (!map || !lastHeatPayload) return;
+
+          const payload = lastHeatPayload;
+
+          if (payload.level === 'region' && this.diseaseView === 'choropleth') return;
+
+          if (payload.features.length === 0) {
+            this.clearHeatSurface(payload.level);
+
+            return;
+          }
+
+          this.renderHeatSurface(payload.level, payload.features, payload.meta, payload.payloadKey);
+        }, delay);
+      },
+
+      /** @param {string} level */
+      clearHeatSurface(level) {
+        const surface = heatSurfaces[level];
+
+        if (!surface) return;
+
+        const { canvas } = surface;
+        const ctx = canvas.getContext('2d');
+
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+
+        canvas.dataset.heatPoints = '0';
+        canvas.dataset.heatWeightTotal = '0';
+        canvas.dataset.heatMaxWeight = '0';
+      },
+
+      /**
+       * Paint the continuous heat surface. Region cells are clipped to their
+       * own in-scope GeoJSON polygon; unit cells emit a bounded radial blob
+       * around valid-weight unit centres only (no extrapolation between
+       * units). Suppressed/missing/zero cells never reach this list (#2436).
+       * @param {string} level
+       * @param {any[]} features
+       * @param {Record<string, any>} meta
+       * @param {string} payloadKey
+       */
+      renderHeatSurface(level, features, meta, payloadKey) {
+        if (!map) return;
+
+        const surface = heatSurfaces[level];
+
+        if (!surface) return;
+
+        const { canvas, field } = surface;
+        const size = map.getSize();
+        const width = Math.max(1, Math.round(size.x));
+        const height = Math.max(1, Math.round(size.y));
+
+        if (surface.width !== width || surface.height !== height) {
+          surface.width = width;
+          surface.height = height;
+          canvas.width = width;
+          canvas.height = height;
+          canvas.style.width = `${width}px`;
+          canvas.style.height = `${height}px`;
+          field.width = width;
+          field.height = height;
+        }
+
+        L.DomUtil.setPosition(canvas, map.containerPointToLayerPoint([0, 0]));
+
+        const zoom = map.getZoom();
+        const bucket = heatZoomBucket(zoom);
+        const cacheKey = `${payloadKey}|z${bucket}`;
+        let grid = heatGridCache.get(cacheKey);
+
+        if (!grid) {
+          const points = level === 'unit' ? buildUnitHeatPoints(features) : buildRegionHeatPoints(features, meta);
+
+          grid = { points };
+          heatGridCache.set(cacheKey, grid);
+
+          if (heatGridCache.size > 24) {
+            const oldest = heatGridCache.keys().next().value;
+
+            if (oldest !== undefined) heatGridCache.delete(oldest);
+          }
+        }
+
+        const points = grid.points;
+        const config = heatZoomConfig(zoom);
+        const fieldCtx = field.getContext('2d');
+        const ctx = canvas.getContext('2d');
+
+        if (!fieldCtx || !ctx) return;
+
+        fieldCtx.setTransform(1, 0, 0, 1, 0, 0);
+        fieldCtx.globalCompositeOperation = 'source-over';
+        fieldCtx.fillStyle = '#000000';
+        fieldCtx.fillRect(0, 0, width, height);
+        fieldCtx.globalCompositeOperation = 'lighter';
+
+        let drawn = 0;
+        let weightTotal = 0;
+        let maxWeight = 0;
+
+        for (const point of points) {
+          const projected = map.latLngToContainerPoint([point.lat, point.lng]);
+
+          if (!Number.isFinite(projected.x) || !Number.isFinite(projected.y)) continue;
+
+          const radius = heatBlobRadius(point.ratio, zoom);
+
+          if (!(radius > 0)) continue;
+
+          const strength = heatBlobStrength(point.ratio, zoom);
+
+          if (
+            projected.x < -radius ||
+            projected.x > width + radius ||
+            projected.y < -radius ||
+            projected.y > height + radius
+          ) {
+            continue;
+          }
+
+          const drawBlob = () => {
+            const gradient = fieldCtx.createRadialGradient(
+              projected.x,
+              projected.y,
+              0,
+              projected.x,
+              projected.y,
+              radius,
+            );
+            gradient.addColorStop(0, `rgba(255, 255, 255, ${strength})`);
+            gradient.addColorStop(0.25, `rgba(255, 255, 255, ${strength * 0.74})`);
+            gradient.addColorStop(0.55, `rgba(255, 255, 255, ${strength * 0.38})`);
+            gradient.addColorStop(0.8, `rgba(255, 255, 255, ${strength * 0.12})`);
+            gradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
+            fieldCtx.fillStyle = gradient;
+            fieldCtx.beginPath();
+            fieldCtx.arc(projected.x, projected.y, radius, 0, Math.PI * 2);
+            fieldCtx.fill();
+          };
+
+          if (level === 'region' && point.geometry) {
+            // Never paint outside the cell's own in-scope polygon.
+            fieldCtx.save();
+            traceGeometryPath(fieldCtx, point.geometry, map);
+            fieldCtx.clip('evenodd');
+            drawBlob();
+            fieldCtx.restore();
+          } else {
+            drawBlob();
+          }
+
+          const weight = Number.isFinite(point.weight) ? point.weight : 0;
+
+          weightTotal += weight;
+          if (weight > maxWeight) maxWeight = weight;
+
+          drawn += 1;
+        }
+
+        fieldCtx.globalCompositeOperation = 'source-over';
+
+        const fieldData = fieldCtx.getImageData(0, 0, width, height);
+        const output = ctx.createImageData(width, height);
+        const src = fieldData.data;
+        const out = output.data;
+        const themeConfig = heatMapThemeConfig(this.mapTheme);
+        const opacityCap = Math.min(DISEASE_HEAT_MAX_OPACITY, config.opacity, themeConfig.opacityCap);
+        const lut = new Uint8Array(256 * 4);
+
+        for (let value = 0; value < 256; value++) {
+          const ratio = value / 255;
+          const hex = heatGradientColorAt(ratio).slice(1);
+          const offset = value * 4;
+          lut[offset] = parseInt(hex.slice(0, 2), 16) || 0;
+          lut[offset + 1] = parseInt(hex.slice(2, 4), 16) || 0;
+          lut[offset + 2] = parseInt(hex.slice(4, 6), 16) || 0;
+          lut[offset + 3] = Math.round(heatAlphaForRatio(ratio, opacityCap) * 255);
+        }
+
+        for (let index = 0; index < src.length; index += 4) {
+          const lookup = src[index] * 4;
+          out[index] = lut[lookup];
+          out[index + 1] = lut[lookup + 1];
+          out[index + 2] = lut[lookup + 2];
+          out[index + 3] = lut[lookup + 3];
+        }
+
+        ctx.putImageData(output, 0, 0);
+
+        canvas.dataset.heatPoints = String(drawn);
+        canvas.dataset.heatWeightTotal = String(Math.round(weightTotal * 1000) / 1000);
+        canvas.dataset.heatMaxWeight = String(Math.round(maxWeight * 1000) / 1000);
+        canvas.dataset.heatZoom = String(zoom);
+        canvas.dataset.heatZoomBucket = String(bucket);
+        canvas.dataset.heatRadius = String(Math.round(config.radius * 100) / 100);
+        canvas.dataset.heatIntensity = String(Math.round(config.intensity * 1000) / 1000);
+        canvas.dataset.heatOpacity = String(Math.round(config.opacity * 1000) / 1000);
+        canvas.dataset.heatMaxOpacity = String(DISEASE_HEAT_MAX_OPACITY);
+        canvas.dataset.heatOpacityCap = String(Math.round(opacityCap * 1000) / 1000);
+        canvas.dataset.heatClip = level === 'region' ? 'polygons' : 'radial';
+        canvas.dataset.heatGradient = themeConfig.gradient;
+        canvas.dataset.heatGradientStops = DISEASE_HEAT_GRADIENT.map((stop) => stop.color).join(',');
+        canvas.dataset.heatAlphaCurve = `gamma-${DISEASE_HEAT_ALPHA_GAMMA}-floor-${DISEASE_HEAT_ALPHA_FLOOR}`;
+        canvas.dataset.heatMapTheme = themeConfig.theme;
+      },
+
+      /**
+       * @param {any} level
+       * @param {any[]} features
+       * @param {Record<string, any>} meta
+       * @param {string} payloadKey
+       */
+      renderDiseaseFeatures(features, level, meta, payloadKey = '') {
+        this.updateDiseaseSummaryExtras(level, features, meta);
+
         if (features.length === 0) {
+          lastHeatPayload = { level, features: [], meta, payloadKey };
+          this.clearHeatSurface(level);
           this.diseaseLegend = [];
           this.diseaseBreaks = [];
+          this.diseaseEmpty = true;
           this.diseaseError = 'در این بازه یا محدوده، داده‌ای ثبت نشده است.';
 
           return;
         }
 
-        if (level === 'unit') {
-          this.diseaseLegend = [];
-          this.diseaseBreaks = [];
+        this.diseaseEmpty = false;
 
-          features.forEach((feature) => {
+        if (level === 'unit') {
+          this.diseaseBreaks = [];
+          this.diseaseLegend = this.buildUnitHeatLegend(features);
+
+          const weights = features.map((feature) => unitHeatWeight(feature?.properties ?? {}));
+
+          features.forEach((feature, index) => {
             if (feature?.geometry?.type !== 'Point') return;
 
-            const [lng, lat] = feature.geometry.coordinates;
-            const latNumber = Number(lat);
-            const lngNumber = Number(lng);
+            // #1404: a malformed `coordinates` must be skipped, never coerced
+            // (`Number(null) === 0`, and destructuring a string yields chars).
+            const coords = Array.isArray(feature.geometry.coordinates) ? feature.geometry.coordinates : [];
+            const [lng, lat] = coords;
 
-            if (!Number.isFinite(latNumber) || !Number.isFinite(lngNumber)) return;
+            if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+            const props = feature.properties ?? {};
+            const weight = weights[index] ?? null;
+            const suppressed = props.suppressed === true || props.cases == null;
+
+            let fillColor = DISEASE_NO_DATA_COLOR;
+            let radius = 6;
+            let fillOpacity = 0.6;
+            let dashArray = '';
+            let strokeColor = '#ffffff';
+            let strokeWeight = 1;
+            let markerClass = 'disease-unit-marker';
+
+            if (suppressed) {
+              // Suppressed cells get NO heat weight: neutral grey + «کمتر از ۵».
+              fillColor = DISEASE_SUPPRESSED_COLOR;
+              strokeColor = DISEASE_SUPPRESSED_COLOR;
+              strokeWeight = 2;
+              radius = 7;
+              fillOpacity = 0.85;
+              dashArray = '4 3';
+              markerClass = 'disease-unit-marker disease-unit-suppressed';
+            } else if (weight !== null && weight > 0) {
+              // #2436/#2446: weighted cells are painted by the continuous heat
+              // surface; keep a small neutral thin-ring anchor for popups and
+              // the one-marker-per-base-unit contract (never a competing blue dot).
+              fillColor = '#ffffff';
+              strokeColor = '#334155';
+              strokeWeight = 1.5;
+              radius = 4;
+              fillOpacity = 0.35;
+              markerClass = 'disease-unit-marker disease-heat-anchor';
+            } else if (weight === 0) {
+              // Exact zero is not suppressed but carries no heat.
+              fillColor = DISEASE_HEAT_ZERO_COLOR;
+              strokeColor = DISEASE_SUPPRESSED_COLOR;
+              radius = 4;
+              fillOpacity = 0.75;
+              markerClass = 'disease-unit-marker disease-unit-zero';
+            }
 
             // Every base unit in scope gets a marker, `cases = 0`
             // included (decision 14) — an absent marker would read
             // as "unit does not exist".
-            L.circleMarker([latNumber, lngNumber], {
+            L.circleMarker([lat, lng], {
               pane: 'diseaseUnitPane',
-              className: 'disease-unit-marker',
-              radius: 7,
-              color: '#ffffff',
-              weight: 2,
-              opacity: 1,
-              fillColor: '#2563eb',
-              fillOpacity: 1,
+              className: markerClass,
+              radius,
+              color: strokeColor,
+              weight: strokeWeight,
+              opacity: suppressed ? 1 : 0.9,
+              dashArray: dashArray || null,
+              fillColor,
+              fillOpacity,
             })
-              .bindPopup(() => this.diseaseUnitPopup(feature.properties))
+              .bindPopup(() => this.diseaseUnitPopup(props))
               .addTo(layerGroups.diseaseUnits);
           });
+
+          lastHeatPayload = { level, features, meta, payloadKey };
+          this.renderHeatSurface('unit', features, meta, payloadKey);
 
           return;
         }
@@ -532,85 +1365,195 @@ export function registerMapDashboard(Alpine) {
         // Server-side quantile (decision ه in #1245). The client reads
         // `class` per feature and `breaks` for the legend, so there is
         // one quantile implementation, not two.
-        const breaks = Array.isArray(meta.breaks)
-          ? meta.breaks
-              .map((/** @type {any} */ value) => this.toRate(value))
-              .filter((/** @type {any} */ value) => value !== null)
-          : [];
+        /** @type {number[]} */
+        const breaks = [];
+
+        if (Array.isArray(meta.breaks)) {
+          for (const raw of meta.breaks) {
+            const value = numericOrNull(raw);
+
+            if (value !== null) breaks.push(value);
+          }
+        }
 
         this.diseaseBreaks = breaks;
         this.diseaseLegend = this.buildDiseaseLegend(breaks, features);
+        const isChoropleth = this.diseaseView === 'choropleth';
 
         const geoLayer = L.geoJSON(
           { type: 'FeatureCollection', features },
           {
             pane: 'diseaseRegionPane',
             style: (/** @type {any} */ feature) => {
-              const rate = this.toRate(feature.properties.rate);
+              const props = feature.properties ?? {};
+              const suppressed = props.suppressed === true;
+              const rate = numericOrNull(props.rate);
+              const cls = regionHeatClass(props, meta);
+
+              if (isChoropleth) {
+                let fillColor = DISEASE_NO_DATA_COLOR;
+
+                if (suppressed) fillColor = DISEASE_SUPPRESSED_COLOR;
+                else if (rate !== null) fillColor = diseaseColor(props.class);
+
+                return {
+                  className: suppressed
+                    ? 'disease-region-shape disease-region-choropleth disease-region-suppressed'
+                    : 'disease-region-shape disease-region-choropleth',
+                  color: '#ffffff',
+                  weight: 1,
+                  opacity: 0.9,
+                  fillColor,
+                  // Grey polygons stay visible but visibly "unknown"/suppressed.
+                  fillOpacity: suppressed ? 0.45 : rate === null ? 0.35 : 0.75,
+                  dashArray: suppressed ? '4 3' : null,
+                };
+              }
+
+              // Heatmap base layer: suppressed/no-data polygons stay neutral;
+              // weighted cells are represented by a separate heat circle.
+              if (suppressed) {
+                return {
+                  className: 'disease-region-shape disease-region-heatmap disease-region-suppressed',
+                  color: DISEASE_SUPPRESSED_COLOR,
+                  weight: 1,
+                  opacity: 0.8,
+                  fillColor: DISEASE_SUPPRESSED_COLOR,
+                  fillOpacity: 0.3,
+                  dashArray: '4 3',
+                };
+              }
 
               return {
+                className: 'disease-region-shape disease-region-heatmap',
                 color: '#ffffff',
                 weight: 1,
-                opacity: 0.9,
-                fillColor: rate === null ? DISEASE_NO_DATA_COLOR : this.diseaseColor(feature.properties.class),
-                // Grey polygons stay visible but visibly "unknown".
-                fillOpacity: rate === null ? 0.35 : 0.75,
+                opacity: cls !== null ? 0.5 : 0.35,
+                fillColor: cls !== null ? DISEASE_HEAT_ZERO_COLOR : DISEASE_NO_DATA_COLOR,
+                fillOpacity: cls !== null ? 0 : 0.25,
               };
             },
             onEachFeature: (/** @type {any} */ feature, /** @type {any} */ polygon) => {
-              polygon.bindPopup(() => this.diseaseRegionPopup(feature.properties));
+              const props = feature.properties ?? {};
+              polygon.bindPopup(() => this.diseaseRegionPopup(props));
             },
           },
         );
 
         layerGroups.diseaseRegions.addLayer(geoLayer);
+
+        // #2436: the old per-region circle markers are replaced by the
+        // continuous clipped heat surface. Choropleth stays discrete and
+        // carries no heat surface.
+        lastHeatPayload = { level, features, meta, payloadKey };
+
+        if (isChoropleth) {
+          this.clearHeatSurface('region');
+        } else {
+          this.renderHeatSurface('region', features, meta, payloadKey);
+        }
       },
 
       /**
-       * @param {any[]} breaks
+       * Top-density areas (only non-suppressed cells) and unmapped-cases
+       * label with `unmapped_suppressed` respected.
+       * @param {any} level
+       * @param {any[]} features
+       * @param {Record<string, any>} meta
+       */
+      updateDiseaseSummaryExtras(level, features, meta) {
+        if (level === 'region') {
+          this.diseaseTopAreas = features
+            .filter(
+              (feature) =>
+                feature?.properties &&
+                feature.properties.suppressed !== true &&
+                numericOrNull(feature.properties.rate) !== null,
+            )
+            .slice()
+            .sort(
+              (a, b) =>
+                /** @type {number} */ (numericOrNull(b.properties.rate)) -
+                /** @type {number} */ (numericOrNull(a.properties.rate)),
+            )
+            .slice(0, 3)
+            .map((feature) => ({
+              id: feature.id ?? String(feature.properties.region_id),
+              name: feature.properties.name,
+              label: `${this.fa(numericOrNull(feature.properties.rate) ?? 0, 1)} در ۱۰٬۰۰۰`,
+            }));
+        } else {
+          this.diseaseTopAreas = features
+            .filter(
+              (feature) =>
+                feature?.properties &&
+                feature.properties.suppressed !== true &&
+                (numericOrNull(feature.properties.cases) ?? 0) > 0,
+            )
+            .slice()
+            .sort(
+              (a, b) =>
+                /** @type {number} */ (numericOrNull(b.properties.cases)) -
+                /** @type {number} */ (numericOrNull(a.properties.cases)),
+            )
+            .slice(0, 3)
+            .map((feature) => ({
+              id: feature.id ?? String(feature.properties.unit_id),
+              name: feature.properties.name,
+              label: `${this.fa(numericOrNull(feature.properties.cases) ?? 0, 0)} مورد`,
+            }));
+        }
+
+        if (Object.prototype.hasOwnProperty.call(meta || {}, 'unmapped_cases')) {
+          if (meta.unmapped_suppressed === true) {
+            this.diseaseUnmappedLabel = 'کمتر از ۵';
+          } else if (meta.unmapped_cases == null) {
+            this.diseaseUnmappedLabel = '—';
+          } else {
+            this.diseaseUnmappedLabel = this.fa(Number(meta.unmapped_cases), 0);
+          }
+        } else {
+          this.diseaseUnmappedLabel = '';
+        }
+      },
+
+      /** @param {any[]} features */
+      buildUnitHeatLegend(features) {
+        const hasWeighted = features.some((feature) => {
+          const weight = unitHeatWeight(feature?.properties ?? {});
+
+          return weight !== null && weight > 0;
+        });
+
+        return buildUnitHeatLegendRows(hasWeighted);
+      },
+
+      /**
+       * Build the region legend from the server's real `meta.breaks` and the
+       * same gradient constants as the painted surface (#2436).
+       * @param {number[]} breaks
        * @param {any[]} features
        */
       buildDiseaseLegend(breaks, features) {
-        const hasRate = features.some((feature) => this.toRate(feature.properties.rate) !== null);
+        const hasRate = features.some(
+          (feature) => feature?.properties?.suppressed !== true && numericOrNull(feature?.properties?.rate) !== null,
+        );
 
-        if (!hasRate) {
-          return [
-            {
-              color: DISEASE_NO_DATA_COLOR,
-              label: 'نرخ قابل محاسبه نیست (جمعیت ثبت نشده)',
-            },
-          ];
-        }
-
-        if (breaks.length === 0) return [];
-
-        const rows = breaks.map((upper, index) => ({
-          color: DISEASE_COLORS[Math.min(index, DISEASE_COLORS.length - 1)],
-          label: index === 0 ? `≤ ${this.fa(upper, 1)}` : `${this.fa(breaks[index - 1], 1)} – ${this.fa(upper, 1)}`,
-        }));
-
-        rows.push({
-          color: DISEASE_COLORS[Math.min(rows.length, DISEASE_COLORS.length - 1)],
-          label: `> ${this.fa(breaks[breaks.length - 1], 1)}`,
-        });
-
-        return rows.slice(0, DISEASE_COLORS.length);
+        return buildRegionHeatLegendRows(
+          breaks,
+          hasRate,
+          (/** @type {number} */ value, /** @type {number} */ digits = 0) => this.fa(value, digits),
+        );
       },
 
       /** @param {any} classIndex */
       diseaseColor(classIndex) {
-        const index = Number.isInteger(Number(classIndex)) ? Number(classIndex) : 0;
-
-        return DISEASE_COLORS[Math.min(Math.max(index, 0), DISEASE_COLORS.length - 1)];
+        return diseaseColor(classIndex);
       },
 
       /** @param {any} value */
       toRate(value) {
-        if (value === null || value === undefined || value === '' || value === '—') return null;
-
-        const number = Number(value);
-
-        return Number.isFinite(number) ? number : null;
+        return numericOrNull(value);
       },
 
       /**
@@ -632,16 +1575,32 @@ export function registerMapDashboard(Alpine) {
         return div.innerHTML;
       },
 
+      /**
+       * Small-cell suppressed cells carry `cases: null` + `suppressed: true`
+       * (#2430); render them as "less than 5", never as zero.
+       *
+       * @param {Record<string, any>} props
+       */
+      diseaseCasesLabel(props) {
+        if (props.suppressed === true || props.cases == null) {
+          return 'کمتر از ۵';
+        }
+
+        return this.fa(Number(props.cases), 0);
+      },
+
       /** @param {Record<string, any>} props */
       diseaseRegionPopup(props) {
-        const rate = this.toRate(props.rate);
+        const rate = numericOrNull(props.rate);
+        const rateLabel =
+          props.suppressed === true ? 'کمتر از ۵' : rate === null ? '—' : this.fa(rate, 1) + ' در ۱۰٬۰۰۰';
 
         return `
                     <div dir="rtl" class="map-popup">
                         <strong>${this.escapeHtml(props.name)}</strong><br>
-                        موارد: ${this.fa(Number(props.cases) || 0, 0)}<br>
+                        موارد: ${this.escapeHtml(this.diseaseCasesLabel(props))}<br>
                         جمعیت: ${props.population == null ? '—' : this.fa(Number(props.population), 0)}<br>
-                        نرخ: ${rate === null ? '—' : this.fa(rate, 1) + ' در ۱۰٬۰۰۰'}
+                        نرخ: ${this.escapeHtml(rateLabel)}
                     </div>`;
       },
 
@@ -650,312 +1609,81 @@ export function registerMapDashboard(Alpine) {
         return `
                     <div dir="rtl" class="map-popup-narrow">
                         <strong>${this.escapeHtml(props.name)}</strong><br>
-                        <span class="badge badge-primary badge-sm">${this.fa(Number(props.cases) || 0, 0)} مورد</span>
+                        <span class="badge badge-primary badge-sm">${this.escapeHtml(this.diseaseCasesLabel(props))} مورد</span>
                     </div>`;
-      },
-
-      /**
-       * @param {string} url
-       * @param {any} layerGroup
-       * @param {string} type
-       * @param {Record<string, string>} headers
-       */
-      async fetchAndRender(url, layerGroup, type, headers) {
-        try {
-          const response = await apiFetch(url, { headers });
-
-          // #1532: never parse a non-GIS body into `renderGeoJSON` — the
-          // `{"message":"Unauthenticated."}` envelope used to clear the layer
-          // and make a 401 look like an empty viewport.
-          if (!response.ok) throw new Error(`${type} ${response.status}`);
-
-          const data = await response.json();
-          this.renderGeoJSON(data, layerGroup, type);
-        } catch (e) {
-          if (e instanceof ApiAuthError) return;
-
-          console.error(`Failed to load ${type}:`, e);
-        }
-      },
-
-      /**
-       * @param {string} bbox
-       * @param {Record<string, string>} headers
-       */
-      async fetchStats(bbox, headers) {
-        try {
-          const response = await apiFetch(`${this.apiBase}/stats?bbox=${bbox}`, { headers });
-          if (!response.ok) throw new Error(`stats ${response.status}`);
-
-          const data = await response.json();
-          this.stats = data;
-        } catch (e) {
-          if (e instanceof ApiAuthError) return;
-
-          console.error('Failed to load stats:', e);
-        }
-      },
-
-      /**
-       * @param {any} geojson
-       * @param {any} layerGroup
-       * @param {string} type
-       */
-      renderGeoJSON(geojson, layerGroup, type) {
-        if (!layerGroup) return;
-        layerGroup.clearLayers();
-
-        if (!geojson.features || geojson.features.length === 0) return;
-
-        geojson.features.forEach((/** @type {any} */ feature) => {
-          if (!feature.geometry) return;
-
-          const props = feature.properties;
-          // #1404: a malformed `coordinates` used to reach Leaflet as
-          // [undefined, undefined] / [null, null] and throw (Invalid
-          // LatLng, or a null-latlng TypeError on addTo), aborting
-          // every feature after it in this payload. Skip just that one.
-          const coords = Array.isArray(feature.geometry.coordinates) ? feature.geometry.coordinates : [];
-          const [lng, lat] = coords;
-
-          if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-            console.warn(`[map-dashboard] skipped ${type} feature with unusable geometry.coordinates`, feature);
-
-            return;
-          }
-
-          let marker;
-          const iconColor = this.getIconColor(type, props);
-
-          if (type === 'unit' || type === 'hardware') {
-            // Perf: one lightweight SVG shape per point instead of a
-            // divIcon DOM node + inner div (same look: white ring,
-            // filled dot; class kept so the e2e count still works).
-            marker = L.circleMarker([lat, lng], {
-              className: type === 'unit' ? 'unit-marker' : 'hardware-marker',
-              radius: type === 'unit' ? 8 : 6,
-              color: '#ffffff',
-              weight: 2,
-              opacity: 1,
-              fillColor: iconColor,
-              fillOpacity: 1,
-            });
-          } else if (type === 'ticket') {
-            // Issue #1352: the diamond is a real element — Leaflet
-            // 1.9.4 appends an HTMLElement `html` — so its dynamic
-            // background is set via CSSOM, not a `style=` string.
-            const diamond = document.createElement('div');
-            diamond.className = 'map-marker-diamond';
-            diamond.style.background = iconColor;
-            marker = L.marker([lat, lng], {
-              icon: L.divIcon({
-                className: 'ticket-marker',
-                html: diamond,
-                iconSize: [12, 12],
-              }),
-            });
-          }
-
-          if (marker) {
-            // Lazy: popup HTML is only built when a point is opened.
-            marker.bindPopup(() => this.createPopup(type, props));
-            marker.on('click', () => this.onFeatureClick(type, props));
-            marker.addTo(layerGroup);
-          }
-        });
-      },
-
-      /**
-       * @param {string} type
-       * @param {Record<string, any>} props
-       */
-      getIconColor(type, props) {
-        if (type === 'unit') {
-          return '#3b82f6';
-        } else if (type === 'hardware') {
-          return props.shutdown ? '#ef4444' : '#22c55e';
-        } else if (type === 'ticket') {
-          /** @type {Record<string, string>} */
-          const colors = {
-            urgent: '#ef4444',
-            high: '#f97316',
-            normal: '#eab308',
-            medium: '#3b82f6',
-            low: '#22c55e',
-          };
-          return colors[props.priority] || '#6b7280';
-        }
-        return '#6b7280';
-      },
-
-      /**
-       * @param {string} type
-       * @param {Record<string, any>} props
-       */
-      createPopup(type, props) {
-        /** @param {any} str */
-        const escapeHtml = (str) => {
-          const div = document.createElement('div');
-          div.textContent = str ?? '';
-          return div.innerHTML;
-        };
-
-        if (type === 'unit') {
-          return `
-                        <div dir="rtl" class="map-popup">
-                            <strong>${escapeHtml(props.name)}</strong><br>
-                            نوع: ${escapeHtml(this.getUnitTypeLabel(props.unit_type_id))}<br>
-                            موقعیت: ${props.lat?.toFixed(6)}, ${props.lng?.toFixed(6)}
-                        </div>`;
-        } else if (type === 'hardware') {
-          return `
-                        <div dir="rtl" class="map-popup">
-                            <strong>${escapeHtml(props.pc_name)}</strong><br>
-                            نوع: ${escapeHtml(props.type || '—')}<br>
-                            CPU: ${escapeHtml(props.cpu || '—')}<br>
-                            RAM: ${escapeHtml(props.ram || '—')}<br>
-                            وضعیت: ${props.shutdown ? 'شات‌داون' : 'فعال'}<br>
-                            واحد: ${escapeHtml(props.unit?.name || '—')}<br>
-                            شخص: ${escapeHtml(props.person?.name || '—')}
-                        </div>`;
-        } else if (type === 'ticket') {
-          return `
-                        <div dir="rtl" class="map-popup">
-                            <strong>${escapeHtml(props.title)}</strong><br>
-                            کد: ${escapeHtml(props.ticket_code)}<br>
-                            اولویت: ${escapeHtml(this.getPriorityLabel(props.priority))}<br>
-                            وضعیت: ${escapeHtml(props.status)}<br>
-                            واحد: ${escapeHtml(props.unit?.name || '—')}
-                        </div>`;
-        }
-        return '';
-      },
-
-      /** @param {any} typeId */
-      getUnitTypeLabel(typeId) {
-        /** @type {Record<number, string>} */
-        const types = {
-          1: 'وزارت بهداشت',
-          2: 'دانشگاه علوم پزشکی',
-          3: 'معاونت بهداشت',
-          4: 'شبکه بهداشت',
-          5: 'مرکز خدمات جامع سلامت شهری',
-          6: 'مرکز خدمات جامع سلامت شهری روستایی',
-          7: 'مرکز خدمات جامع سلامت روستایی',
-          9: 'خانه بهداشت',
-          13: 'مرکز هاری',
-          18: 'خانه بهداشت کارگری',
-          20: 'خانه های کارگری',
-        };
-        return types[typeId] || 'نامشخص';
-      },
-
-      /** @param {any} priority */
-      getPriorityLabel(priority) {
-        /** @type {Record<string, string>} */
-        const labels = {
-          urgent: 'فوری',
-          high: 'بالا',
-          normal: 'عادی',
-          medium: 'متوسط',
-          low: 'پایین',
-        };
-        return labels[priority] || priority;
-      },
-
-      /** @param {any} priority */
-      getPriorityBadge(priority) {
-        /** @type {Record<string, string>} */
-        const badges = {
-          urgent: 'badge-error',
-          high: 'badge-warning',
-          normal: 'badge-info',
-          medium: 'badge-primary',
-          low: 'badge-success',
-        };
-        return badges[priority] || 'badge-ghost';
-      },
-
-      /**
-       * @param {string} type
-       * @param {Record<string, any>} props
-       */
-      onFeatureClick(type, props) {
-        if (type === 'unit') {
-          this.$wire.dispatch('unitSelected', /** @type {any} */ ([props.id]));
-        }
       },
 
       /** @param {string} layer */
       toggleLayer(layer) {
-        const isDisease = layer === 'diseases';
+        if (layer !== 'diseases') return;
 
         if (this.activeLayers.includes(layer)) {
           this.activeLayers = this.activeLayers.filter((l) => l !== layer);
 
-          if (isDisease) {
-            // Two sibling groups, cleared explicitly:
-            // `LayerGroup.clearLayers()` is not recursive, and a
-            // parent group would only detach its children.
-            layerGroups.diseaseRegions?.clearLayers();
-            layerGroups.diseaseUnits?.clearLayers();
+          // Two sibling groups, cleared explicitly:
+          // `LayerGroup.clearLayers()` is not recursive, and a
+          // parent group would only detach its children.
+          layerGroups.diseaseRegions?.clearLayers();
+          layerGroups.diseaseUnits?.clearLayers();
 
-            if (map) {
-              [layerGroups.diseaseRegions, layerGroups.diseaseUnits].forEach((group) => {
-                if (group && map.hasLayer(group)) map.removeLayer(group);
-              });
+          // #2436: drop cached heat grids and paint on the hidden layer.
+          clearTimeout(heatRedrawTimer);
+          heatRedrawTimer = null;
+          heatGridCache.clear();
+          lastHeatPayload = null;
+          this.clearHeatSurface('region');
+          this.clearHeatSurface('unit');
 
-              ['diseaseRegionPane', 'diseaseUnitPane'].forEach((paneName) => {
-                const pane = map.getPane(paneName);
+          if (map) {
+            [layerGroups.diseaseRegions, layerGroups.diseaseUnits].forEach((group) => {
+              if (group && map.hasLayer(group)) map.removeLayer(group);
+            });
 
-                if (!pane) return;
+            ['diseaseRegionPane', 'diseaseUnitPane'].forEach((paneName) => {
+              const pane = map.getPane(paneName);
 
-                pane.style.opacity = '0';
-                pane.style.pointerEvents = 'none';
-              });
-            }
+              if (!pane) return;
 
-            this.diseaseLevel = null;
-            this.diseaseLegend = [];
-            this.diseaseBreaks = [];
-            this.diseaseError = '';
-            // Discard any response still in flight: re-enabling the
-            // layer must not show the old period's data.
-            this.diseaseRequestId += 1;
-          } else {
-            layerGroups[layer]?.clearLayers();
-            if (map && layerGroups[layer]) {
-              map.removeLayer(layerGroups[layer]);
-            }
+              pane.style.opacity = '0';
+              pane.style.pointerEvents = 'none';
+            });
           }
+
+          this.diseaseLevel = null;
+          this.diseaseLegend = [];
+          this.diseaseBreaks = [];
+          this.diseaseError = '';
+          this.diseaseEmpty = false;
+          this.diseaseLastKey = '';
+          this.diseaseStatsKey = '';
+          this.diseaseTopAreas = [];
+          this.diseaseUnmappedLabel = '';
+          this.diseaseStatsError = '';
+          this.diseaseStats = { cases: 0, population: null, rate: null, suppressed: false };
+          // Discard any response still in flight: re-enabling the
+          // layer must not show the old period's data.
+          this.diseaseRequestId += 1;
+          this.diseaseStatsRequestId += 1;
         } else {
           this.activeLayers.push(layer);
 
-          if (isDisease) {
-            if (map) {
-              layerGroups.diseaseRegions.addTo(map);
-              layerGroups.diseaseUnits.addTo(map);
-            }
+          if (map) {
+            layerGroups.diseaseRegions.addTo(map);
+            if (this.diseaseMarkersVisible) layerGroups.diseaseUnits.addTo(map);
+          }
 
-            // Catalogue is fetched once; the map fetch follows it.
-            this.loadDiseases();
-          } else if (map && layerGroups[layer] && !map.hasLayer(layerGroups[layer])) {
-            layerGroups[layer].addTo(map);
+          // Catalogue is fetched once; the map/stats fetch follows it.
+          this.diseaseLastKey = '';
+          this.diseaseStatsKey = '';
+          this.loadDiseases();
+          if (this.disease.id) {
+            this.loadDiseaseLayer(true);
+            this.loadDiseaseStats(true);
           }
 
           this.loadLayers();
         }
         this.$wire.dispatch('layerToggled', /** @type {any} */ ([layer]));
-      },
-
-      /**
-       * @param {string} key
-       * @param {any} value
-       */
-      setFilter(key, value) {
-        this.filters[key] = value;
-        this.$wire.dispatch('filterChanged', /** @type {any} */ ([this.filters]));
-        this.loadLayers();
       },
     };
   });

@@ -1,13 +1,14 @@
 <?php
 use App\Models\Estekhdam;
-use App\Models\Hardware;
 use App\Models\Person as PersonModel;
 use App\Models\Radif;
 use App\Models\Semat;
 use App\Models\Tahsil;
 use App\Models\Unit;
 use App\Services\AccessService;
+use App\Services\PersonDeletionOutcome;
 use App\Services\PersonService;
+use App\Services\PersonUpdateOutcome;
 use App\Support\PersonRules;
 use App\Support\SignedDownload;
 use App\Traits\ClampsPageSize;
@@ -29,6 +30,17 @@ return new class extends Component
     use ClampsPageSize;
     use Toast;
     use WithPagination;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route accepts EITHER half of
+     * `kargozini|manage_personnel`; the read/render path re-checked neither
+     * after a mid-session revoke. `boot()` runs on mount AND hydrate, before
+     * every public method and render.
+     */
+    public function boot(): void
+    {
+        abort_unless(auth()->user()?->canAny(['kargozini', 'manage_personnel']), 403);
+    }
 
     public bool $showHelpModal = false;
 
@@ -84,7 +96,18 @@ return new class extends Component
 
     public function clearFilters(): void
     {
-        $this->reset(['filter_u_id', 'filter_s_id', 'filter_t_id', 'filter_e_id', 'filter_r_id', 'filterUnitModal']);
+        $this->reset(['search', 'filter_u_id', 'filter_s_id', 'filter_t_id', 'filter_e_id', 'filter_r_id', 'filterUnitModal']);
+        $this->resetPage();
+    }
+
+    /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updated(string $property): void
+    {
+        if (in_array($property, ['search', 'filter_u_id', 'filter_s_id', 'filter_t_id', 'filter_e_id', 'filter_r_id'], true)) {
+            $this->resetPage();
+        }
     }
 
     /**
@@ -168,17 +191,32 @@ return new class extends Component
             return;
         }
 
-        // #959: hardwares.n_code has no FK, so deleting the person would
-        // silently orphan every hardware row it owns (invisible to every
-        // unit, uneditable by anyone). Refuse while any hardware exists.
-        if (Hardware::where('n_code', $person->n_code)->exists()) {
-            $this->error('امکان حذف وجود ندارد زیرا برای این پرسنل سخت‌افزار ثبت شده است.', position: 'toast-bottom');
-
-            return;
-        }
-
+        // #959/#2274: hardwares.n_code has no FK, so the guard and the delete
+        // must run under the person row lock in PersonService — otherwise a
+        // concurrent hardware create/update commits between them and leaves an
+        // orphan row. The scope check above stays as the fast path; the service
+        // re-checks scope, hardware and linked users under the lock.
         try {
-            $person->delete();
+            $outcome = app(PersonService::class)->delete($person, $accessibleIds);
+
+            if ($outcome === PersonDeletionOutcome::HardwareExists) {
+                $this->error('امکان حذف وجود ندارد زیرا برای این پرسنل سخت‌افزار ثبت شده است.', position: 'toast-bottom');
+
+                return;
+            }
+
+            if ($outcome === PersonDeletionOutcome::OutOfScope) {
+                $this->error('شما مجاز به حذف این پرسنل نیستید.', position: 'toast-bottom');
+
+                return;
+            }
+
+            if ($outcome === PersonDeletionOutcome::UserLinked) {
+                $this->error('امکان حذف وجود ندارد زیرا در جدول دیگری استفاده شده است.', position: 'toast-bottom');
+
+                return;
+            }
+
             $this->warning("$person->f_name $person->l_name حذف شد", 'با موفقیت', position: 'toast-bottom');
         } catch (\Exception $e) {
             $this->error('امکان حذف وجود ندارد زیرا در جدول دیگری استفاده شده است.', position: 'toast-bottom');
@@ -225,7 +263,7 @@ return new class extends Component
                 return;
             }
 
-            app(PersonService::class)->update($person, [
+            $outcome = app(PersonService::class)->update($person, [
                 'n_code' => $this->n_code,
                 'f_name' => $this->f_name,
                 'l_name' => $this->l_name,
@@ -235,7 +273,31 @@ return new class extends Component
                 'r_id' => $this->r_id,
                 'u_id' => $this->u_id,
                 'phone' => $this->phone,
-            ]);
+            ], $accessibleIds);
+
+            if ($outcome === PersonUpdateOutcome::OutOfScope) {
+                $this->error('شما مجاز به ویرایش این پرسنل نیستید.', position: 'toast-bottom');
+
+                return;
+            }
+
+            if ($outcome === PersonUpdateOutcome::DestinationOutOfScope) {
+                $this->error('شما مجاز به انتقال این پرسنل به این واحد نیستید.', position: 'toast-bottom');
+
+                return;
+            }
+
+            if ($outcome === PersonUpdateOutcome::NCodeChanged) {
+                $this->addError('n_code', 'کد ملی قابل تغییر نیست.');
+
+                return;
+            }
+
+            if ($outcome === PersonUpdateOutcome::Deleted) {
+                $this->error('شخص یافت نشد', position: 'toast-bottom');
+
+                return;
+            }
 
             $this->success('شخص به‌روزرسانی شد');
         } else {

@@ -1,6 +1,7 @@
 <?php
 
 use App\Exceptions\BackupValidationException;
+use App\Exceptions\RestoreInProgressException;
 use App\Models\BackupRun;
 use App\Models\User;
 use App\Services\ActivityLogService;
@@ -21,9 +22,21 @@ use Mary\Traits\Toast;
 
 return new class extends Component
 {
+    use ConfirmsPassword;
     use Toast;
     use WithFileUploads;
-    use ConfirmsPassword;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route is `role:admin`, not a
+     * permission, and middleware does not run on `/livewire/update`. Without
+     * this guard `backupTables()`/`latestBackupRun()`/`scheduledArchiveHealth()`
+     * stayed readable after the role was removed mid-session. `boot()` runs on
+     * mount AND hydrate, before every public method and render.
+     */
+    public function boot(): void
+    {
+        abort_unless($this->isAdmin(), 403, 'شما دسترسی به بک‌آپ ندارید.');
+    }
 
     /**
      * The uploaded backup archive. The restore reads it inside the same
@@ -60,7 +73,8 @@ return new class extends Component
     }
 
     /**
-     * The tables a backup may cover — the 32 business tables.
+     * The tables a backup may cover — the 37 registered tables, including
+     * the Spatie role/permission tables (issue #2270).
      *
      * @return list<string>
      */
@@ -207,10 +221,13 @@ return new class extends Component
             return;
         }
 
-        // Owner decision Q2-(a): restoring the accounts replaces them, and
-        // the role assignments and the API tokens of the old accounts are
-        // NOT part of the backup — the restore revokes them, so the admin has
-        // to confirm the warning first.
+        // Owner decision Q2-(a) / #2270: restoring the accounts replaces
+        // them. A per-table `users` restoration revokes the old accounts'
+        // role/permission grants together with their API tokens and sessions;
+        // a full restoration brings the grant tables and attachment files
+        // back from the archive, while API tokens and web sessions are still
+        // never part of the backup and stay revoked. Either way the admin
+        // has to confirm the warning first.
         if ($this->touchesUsers() && ! $this->restoreConfirmed) {
             $this->error('برای بازگردانی جدول کاربران باید هشدار را تأیید کنید.', position: 'toast-bottom');
 
@@ -229,6 +246,13 @@ return new class extends Component
             $result = app(RestoreService::class)->restoreArchive($path, $full ? null : $this->restoreTarget);
         } catch (BackupValidationException $e) {
             $this->reset('backupFile', 'restoreConfirmed');
+            $this->error($e->getMessage(), position: 'toast-bottom');
+
+            return;
+        } catch (RestoreInProgressException $e) {
+            // #2324: another restore holds the global restore lock. Nothing
+            // was changed; keep the file so the admin can retry once the
+            // other run finishes.
             $this->error($e->getMessage(), position: 'toast-bottom');
 
             return;
@@ -291,7 +315,7 @@ return new class extends Component
 
     <div class="space-y-4">
         <p class="text-sm opacity-70">
-            بک‌آپ یک جدول یا همهٔ ۳۲ جدول کسب‌وکار را در یک فایل zip می‌گیرد.
+            بک‌آپ یک جدول یا همهٔ ۳۷ جدول (شامل نقش‌ها/مجوزها و فایل‌های پیوست) را در یک فایل zip می‌گیرد.
             دانلود با لینک انجام می‌شود و بازگردانی همیشه در یک تراکنش انجام می‌گیرد:
             اگر فایل ایرادی داشته باشد، هیچ تغییری در داده‌ها داده نمی‌شود.
         </p>
@@ -304,6 +328,7 @@ return new class extends Component
             'alert mb-4',
             'alert-info' => $latestBackupRun === null,
             'alert-success' => $latestBackupRun?->status === 'success',
+            'alert-warning' => $latestBackupRun?->status === 'warning',
             'alert-error' => $latestBackupRun?->status === 'failure',
         ]) role="status">
             <div>
@@ -314,21 +339,27 @@ return new class extends Component
                 @else
                     <p class="text-sm">
                         زمان: {{ $latestBackupRun->created_at?->format('Y-m-d H:i') }} —
-                        نتیجه: {{ $latestBackupRun->status === 'success' ? 'موفق' : 'ناموفق' }}
+                        نتیجه: {{ $latestBackupRun->status === 'success' ? 'موفق' : ($latestBackupRun->status === 'warning' ? 'هشدار' : 'ناموفق') }}
                     </p>
 
-                    @if($latestBackupRun->status === 'success' && $latestBackupRun->archive)
+                    @if(in_array($latestBackupRun->status, ['success', 'warning'], true) && $latestBackupRun->archive)
                         <p class="text-sm font-mono text-xs opacity-70">{{ $latestBackupRun->archive }}</p>
                     @endif
 
-                    @if($latestBackupRun->status === 'failure' && $latestBackupRun->message)
-                        <p class="text-sm">خطا: {{ $latestBackupRun->message }}</p>
+                    @if(in_array($latestBackupRun->status, ['failure', 'warning'], true) && $latestBackupRun->message)
+                        <p class="text-sm">{{ $latestBackupRun->status === 'failure' ? 'خطا: ' : 'هشدار: ' }}{{ $latestBackupRun->message }}</p>
                     @endif
                 @endif
 
                 <p class="text-xs opacity-70 mt-1">
-                    آرشیوهای خودکار فقط روی همین سرور نگه داشته می‌شوند؛
-                    این نسخهٔ محلی در برابر از دست رفتن کامل سرور یا دیسک محافظت نمی‌کند.
+                    @if(filled(config('backup.offhost.disk')))
+                        آرشیوهای خودکار پس از ساخت به‌صورت خودکار روی دیسک off-host
+                        «{{ config('backup.offhost.disk') }}» کپی می‌شوند.
+                    @else
+                        آرشیوهای خودکار فقط روی همین سرور نگه داشته می‌شوند؛
+                        برای محافظت در برابر از دست رفتن کامل سرور یا دیسک،
+                        دیسک off-host را با BACKUP_OFFHOST_DISK پیکربندی کنید.
+                    @endif
                 </p>
             </div>
         </div>
@@ -402,15 +433,26 @@ return new class extends Component
             @if($this->touchesUsers())
                 <div class="alert alert-warning" role="alert">
                     <div>
-                        <p class="font-bold">هشدار: بازگردانی جدول کاربران</p>
-                        <p class="text-sm">
-                            بازگردانی جدول «users» حساب‌ها را جایگزین می‌کند؛
-                            نقش‌ها، توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند و بازنمی‌گردند.
-                            کاربران اپ موبایل و مرورگر باید دوباره وارد شوند و نقش‌ها باید دستی تخصیص داده شوند؛
-                            فقط نشست همین صفحه که بازگردانی از آن اجرا می‌شود باقی می‌ماند.
-                            با درایور فایل یا Redis، همهٔ نشست‌های وب — از جمله نشست‌های مهمان — پاک می‌شوند.
-                            همین هشدار برای بازگردانی کامل هم صدق می‌کند.
-                        </p>
+                        @if($restoreTarget === 'users')
+                            <p class="font-bold">هشدار: بازگردانی جدول کاربران</p>
+                            <p class="text-sm">
+                                بازگردانی جدول «users» حساب‌ها را جایگزین می‌کند؛
+                                نقش‌ها و مجوزها، توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند و بازنمی‌گردند
+                                (این فایل فقط جدول users را دارد و جداول نقش/مجوز در آن نیست).
+                                کاربران اپ موبایل و مرورگر باید دوباره وارد شوند و نقش‌ها باید دستی تخصیص داده شوند؛
+                                فقط نشست همین صفحه که بازگردانی از آن اجرا می‌شود باقی می‌ماند.
+                                با درایور فایل یا Redis، همهٔ نشست‌های وب — از جمله نشست‌های مهمان — پاک می‌شوند.
+                            </p>
+                        @else
+                            <p class="font-bold">هشدار: بازگردانی کامل</p>
+                            <p class="text-sm">
+                                بازگردانی کامل همهٔ حساب‌ها را جایگزین می‌کند. جداول نقش/مجوز (Spatie) و فایل‌های پیوست از همان فایل بک‌آپ بازگردانده می‌شوند؛
+                                اما توکن‌های API و نشست‌های وب جزو بک‌آپ نیستند و توکن‌ها و نشست‌های وب همهٔ حساب‌های پیش از بازگردانی باطل می‌شوند و بازنمی‌گردند.
+                                کاربران اپ موبایل و مرورگر باید دوباره وارد شوند؛
+                                فقط نشست همین صفحه که بازگردانی از آن اجرا می‌شود باقی می‌ماند.
+                                با درایور فایل یا Redis، همهٔ نشست‌های وب — از جمله نشست‌های مهمان — پاک می‌شوند.
+                            </p>
+                        @endif
                         <label class="flex items-center gap-2 mt-2">
                             <input type="checkbox" class="checkbox checkbox-sm" wire:model="restoreConfirmed" />
                             <span class="text-sm">این هشدار را خواندم و می‌دانم.</span>

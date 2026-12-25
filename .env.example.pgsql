@@ -21,19 +21,25 @@ TRUSTED_PROXIES=
 # allowlist that makes a wrong TRUSTED_PROXIES fail closed. Defaults to APP_URL
 # when left empty — set it explicitly in production if you serve other names.
 TRUSTED_HOSTS=
-# ── Map / routing / geocoding servers ──
-# تایل/نقشه (OpenStreetMap)
-# قالب کامل آدرس تایل (OSM)
-TILE_URL_TEMPLATE=https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png
-# مسیریابی (OSRM)
-ROUTING_SERVER_IP=127.0.0.1
-ROUTING_SERVER_PORT=5000
-ROUTING_SERVER_SCHEME=http
-# آدرس‌یابی (Nominatim)
-GEOCODING_SERVER_IP=127.0.0.1
-GEOCODING_SERVER_PORT=8088
-GEOCODING_SERVER_SCHEME=http
+# ── Map gateway ──
+# All map services share one gateway host and scheme. Change these two values
+# when the gateway address or transport changes (for example, http -> https).
+MAP_SERVER_IP=127.0.0.1
+MAP_SERVER_SCHEME=http
 
+# Each service has its own gateway port and path prefix.
+MAP_TILES_PORT=8080
+MAP_TILES_PATH=/tiles
+
+MAP_ROUTING_PORT=8080
+MAP_ROUTING_PATH=/routing
+
+MAP_GEOCODING_PORT=8080
+MAP_GEOCODING_PATH=/nominatim
+
+# Optional legacy/custom tile URL override. Leave empty to use MAP_SERVER_*
+# together with MAP_TILES_PORT and MAP_TILES_PATH.
+TILE_URL_TEMPLATE=
 APP_LOCALE=fa
 APP_FALLBACK_LOCALE=en
 APP_FAKER_LOCALE=en_US
@@ -45,10 +51,16 @@ PHP_CLI_SERVER_WORKERS=4
 
 BCRYPT_ROUNDS=12
 
+# ── Logging (#2277) ──
+# Production profile: rotate daily under storage/logs/laravel-YYYY-MM-DD.log,
+# delete files older than LOG_DAILY_DAYS (0 is clamped to 1), and keep the
+# level at info so debug payloads stay out of production logs. A local/demo
+# install may lower LOG_LEVEL or switch LOG_STACK to single.
 LOG_CHANNEL=stack
-LOG_STACK=single
+LOG_STACK=daily
 LOG_DEPRECATIONS_CHANNEL=null
-LOG_LEVEL=debug
+LOG_LEVEL=info
+LOG_DAILY_DAYS=14
 
 DB_CONNECTION=pgsql
 DB_HOST=127.0.0.1
@@ -76,6 +88,14 @@ SESSION_ENCRYPT=true
 # SESSION_SECURE_COOKIE=true
 SESSION_PATH=/
 SESSION_DOMAIN=null
+
+# Sanctum (web session + bearer API)
+# Extra stateful origins only (comma-separated); the request host and APP_URL
+# host are always stateful (#1532). Leave empty in production unless an extra
+# origin (for example a separate frontend host) needs cookie auth.
+SANCTUM_STATEFUL_DOMAINS=
+SANCTUM_TOKEN_EXPIRATION=1440
+SANCTUM_MAX_TOKENS_PER_USER=10
 
 BROADCAST_CONNECTION=log
 FILESYSTEM_DISK=local
@@ -122,3 +142,38 @@ ZABBIX_TOKEN=
 # Unset, the 5-minute sync records a failed run and the dashboard banner flags it.
 ZABBIX_OUT_ITEM_ID=<item-id>
 ZABBIX_IN_ITEM_ID=<item-id>
+
+# ── Sentry (production only) ──
+# Leave the DSN empty to keep Sentry disabled (no external traffic). See
+# install-guid.md §14 and docs/operations/monitoring.md before enabling it.
+SENTRY_LARAVEL_DSN=
+SENTRY_TRACES_SAMPLE_RATE=0.2
+SENTRY_PROFILES_SAMPLE_RATE=0.1
+
+# ── Monitoring alert thresholds (#2276/#2333) ──
+# Evaluated by the scheduled `php artisan ops:check`; see docs/operations/monitoring.md.
+MONITORING_FAILED_JOBS_ENABLED=true
+MONITORING_FAILED_JOBS_THRESHOLD=1
+MONITORING_FAILED_JOBS_WINDOW_MINUTES=15
+MONITORING_DISK_ENABLED=true
+MONITORING_DISK_PATH=
+MONITORING_DISK_WARN_PERCENT=85
+MONITORING_DISK_CRITICAL_PERCENT=95
+MONITORING_CERT_ENABLED=false
+MONITORING_CERT_HOST=
+MONITORING_CERT_PORT=443
+MONITORING_CERT_WARN_DAYS=21
+MONITORING_CERT_CRITICAL_DAYS=7
+MONITORING_BACKUP_ENABLED=true
+MONITORING_BACKUP_MAX_AGE_HOURS=26
+MONITORING_SCHEDULER_ENABLED=true
+MONITORING_SCHEDULER_STALE_MINUTES=15
+
+# Off-host backup copy (issue #2270). Set BACKUP_OFFHOST_DISK to a configured
+# filesystem disk name (for example `s3`, or a custom disk in
+# config/filesystems.php) to copy every completed archive automatically after
+# backup. Leave empty for local-only backups. Disk credentials stay in that
+# disk's own env vars (for example AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY /
+# AWS_BUCKET) and never belong in code.
+BACKUP_OFFHOST_DISK=
+BACKUP_OFFHOST_PATH=backups

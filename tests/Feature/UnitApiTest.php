@@ -10,6 +10,7 @@ use App\Models\Todo;
 use App\Models\Unit;
 use App\Models\UnitPopulation;
 use App\Models\UnitType;
+use App\Models\UnitTypeRelationship;
 use App\Models\User;
 use App\Services\CacheInvalidationServiceInterface;
 use App\Support\RoleGuard;
@@ -18,6 +19,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Session;
+use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Spatie\Permission\Models\Role;
 use Tests\Support\Concerns\InteractsWithApiTokens;
@@ -98,6 +100,25 @@ class UnitApiTest extends TestCase
             ->assertJsonStructure(['data' => ['id', 'name']]);
     }
 
+    /**
+     * #2186: a non-numeric or overflow `{unit}` segment must be rejected by the
+     * route constraint (404) before implicit binding — PostgreSQL then fails the
+     * bigint comparison with SQLSTATE 22P02/22003 and the API answered 500.
+     */
+    public function test_invalid_unit_id_returns_404(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['organization']);
+        $token = $this->createApiToken($user, ['units:read', 'units:write']);
+
+        $this->apiGet('/api/units/abc', $token)->assertNotFound();
+        $this->apiGet('/api/units/9999999999999999999', $token)->assertNotFound();
+        // Numeric but missing: normal 404 from implicit binding.
+        $this->apiGet('/api/units/999999', $token)->assertNotFound();
+
+        $this->apiPut('/api/units/abc', ['name' => 'x'], $token)->assertNotFound();
+        $this->apiDelete('/api/units/9999999999999999999', $token)->assertNotFound();
+    }
+
     public function test_user_cannot_show_inaccessible_unit(): void
     {
         $this->createUserWithUnit(['organization']);
@@ -107,7 +128,8 @@ class UnitApiTest extends TestCase
 
         $response = $this->apiGet("/api/units/{$inaccessible->id}", $token);
 
-        $response->assertStatus(403);
+        // API audit: out-of-scope reads answer 404, not a 403 that confirms existence.
+        $response->assertNotFound();
     }
 
     public function test_admin_can_create_root_unit(): void
@@ -137,6 +159,128 @@ class UnitApiTest extends TestCase
             ->assertJson(['success' => true]);
 
         $this->assertDatabaseHas('units', ['name' => 'New Unit', 'unit_type_id' => UnitType::ROOT_ID]);
+    }
+
+    /**
+     * #2192: `region_id`, `parent_id` and `unit_type_id` are bigint FK columns.
+     * Without `integer` the raw payload reached the existence verifier and
+     * PostgreSQL raised `22P02` (or `22003` for an overflowing literal), which
+     * this app answers as a 500. `integer` makes both a 422 before the query.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function malformedForeignIdProvider(): array
+    {
+        return [
+            'non-numeric string' => ['abc'],
+            // 19 digits, beyond bigint's range — PostgreSQL raised `22003`.
+            'overflowing integer' => ['9999999999999999999'],
+        ];
+    }
+
+    #[DataProvider('malformedForeignIdProvider')]
+    public function test_store_rejects_non_integer_foreign_keys(string $value): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['organization']);
+        $this->seedRootUnitType();
+        $token = $this->createApiToken($user, ['units:read', 'units:write']);
+
+        foreach (['region_id', 'parent_id', 'unit_type_id'] as $field) {
+            $payload = ['name' => 'Unit-2192', 'unit_type_id' => UnitType::ROOT_ID];
+            $payload[$field] = $value;
+
+            $this->apiPost('/api/units', $payload, $token)
+                ->assertStatus(422)
+                ->assertJsonValidationErrors($field);
+        }
+
+        $this->assertDatabaseMissing('units', ['name' => 'Unit-2192']);
+    }
+
+    #[DataProvider('malformedForeignIdProvider')]
+    public function test_update_rejects_non_integer_foreign_keys(string $value): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['organization']);
+        $this->seedRootUnitType();
+        $token = $this->createApiToken($user, ['units:read', 'units:write']);
+
+        foreach (['region_id', 'parent_id', 'unit_type_id'] as $field) {
+            $this->apiPut("/api/units/{$unit->id}", [$field => $value], $token)
+                ->assertStatus(422)
+                ->assertJsonValidationErrors($field);
+        }
+
+        $this->assertSame($unit->unit_type_id, $unit->fresh()->unit_type_id);
+    }
+
+    /**
+     * #2218: a JSON `true` passes `integer` (`filter_var(true) === 1`) and the
+     * loose parent-scope `in_array`, so the unit was filed under out-of-scope
+     * unit 1 — or, worse, moved there on update.
+     */
+    public function test_store_rejects_a_boolean_parent_id_with_422(): void
+    {
+        $this->seedRootUnitType();
+        UnitTypeRelationship::create([
+            'child_unit_type_id' => UnitType::ROOT_ID,
+            'allowed_parent_unit_type_id' => UnitType::ROOT_ID,
+        ]);
+        // Unit 1 exists and is the allowed parent type, but is out of scope.
+        Unit::factory()->create(['id' => 1, 'unit_type_id' => UnitType::ROOT_ID]);
+        $this->resyncSequence('units');
+
+        ['user' => $user] = $this->createUserWithUnit(['organization']);
+        $token = $this->createApiToken($user, ['units:read', 'units:write']);
+
+        $this->apiPost('/api/units', [
+            'name' => 'Unit-bool-parent',
+            'unit_type_id' => UnitType::ROOT_ID,
+            'parent_id' => true,
+        ], $token)->assertStatus(422)
+            ->assertJsonValidationErrors('parent_id');
+
+        $this->assertDatabaseMissing('units', ['name' => 'Unit-bool-parent']);
+    }
+
+    public function test_store_rejects_a_boolean_region_id_with_422(): void
+    {
+        $this->seedRootUnitType();
+        DB::table('regions')->insert([
+            'id' => 1,
+            'name' => 'Region-1',
+            'type' => 'province',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $this->resyncSequence('regions');
+
+        ['user' => $user] = $this->createUserWithUnit(['organization']);
+        $token = $this->createApiToken($user, ['units:read', 'units:write']);
+
+        $this->apiPost('/api/units', [
+            'name' => 'Unit-bool-region',
+            'unit_type_id' => UnitType::ROOT_ID,
+            'region_id' => true,
+        ], $token)->assertStatus(422)
+            ->assertJsonValidationErrors('region_id');
+
+        $this->assertDatabaseMissing('units', ['name' => 'Unit-bool-region']);
+    }
+
+    public function test_update_rejects_a_boolean_parent_id_with_422(): void
+    {
+        Unit::factory()->create(['id' => 1]);
+        $this->resyncSequence('units');
+
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['organization']);
+        $this->assertNotSame(1, $unit->id);
+        $token = $this->createApiToken($user, ['units:read', 'units:write']);
+
+        $this->apiPut("/api/units/{$unit->id}", ['parent_id' => true], $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('parent_id');
+
+        $this->assertNull($unit->fresh()->parent_id);
     }
 
     public function test_user_can_update_accessible_unit(): void
@@ -383,7 +527,12 @@ class UnitApiTest extends TestCase
      */
     public function test_user_cannot_delete_unit_with_accounts(): void
     {
-        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+        // The caller must be the account created by the helper, not
+        // `User::first()`: Postgres seq scan has no ORDER BY and dead tuples
+        // from earlier tests leave holes, so the second account below can come
+        // first. A staff account holds no unit, which turned the expected 422
+        // into a 403 (PHP 8.6 job, PR #2166).
+        ['unit' => $unit, 'user' => $user] = $this->createUserWithUnit(['organization']);
         $target = Unit::create(['name' => 'Assigned', 'parent_id' => $unit->id]);
         $staff = User::factory()->create();
         DB::table('user_units')->insert([
@@ -392,7 +541,6 @@ class UnitApiTest extends TestCase
             'role' => 'staff',
             'is_primary' => true,
         ]);
-        $user = User::first();
         $token = $this->createApiToken($user, ['units:read', 'units:write']);
 
         $response = $this->apiDelete("/api/units/{$target->id}", $token);
@@ -519,11 +667,201 @@ class UnitApiTest extends TestCase
 
         $this->apiGet('/api/units?per_page=0', $token)->assertStatus(422);
 
-        // Junk input keeps the existing fallback rather than failing, and a
-        // valid page is still bounded.
+        // Both bounds are 422 and no rows are silently dropped; a valid page is
+        // still bounded.
         $ok = $this->apiGet('/api/units?per_page=20', $token);
         $ok->assertStatus(200);
         $this->assertCount(20, $ok->json('data'));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function invalidPerPageProvider(): array
+    {
+        return [
+            'boolean true' => ['true'],
+            'float' => ['1.5'],
+            'quoted decimal' => ['"1.5"'],
+            'zero' => ['0'],
+            'negative' => ['-1'],
+            'malformed string' => ['abc'],
+            'scientific notation' => ['1e2'],
+        ];
+    }
+
+    /**
+     * T4 (#2211): units use the same strict `per_page` contract as tickets and
+     * notifications, so a sloppy value is a 422 rather than a silent fallback.
+     */
+    #[DataProvider('invalidPerPageProvider')]
+    public function test_pagination_rejects_non_strict_per_page(string $value): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+
+        Unit::create(['name' => 'Child', 'parent_id' => $unit->id]);
+
+        $user = User::first();
+        $token = $this->createApiToken($user, ['units:read']);
+        $countBefore = Unit::count();
+
+        $this->apiGet('/api/units?per_page='.urlencode($value), $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['per_page']);
+
+        $this->assertSame($countBefore, Unit::count());
+    }
+
+    public function test_pagination_rejects_an_array_per_page(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+        Unit::create(['name' => 'Child', 'parent_id' => $unit->id]);
+
+        $user = User::first();
+        $token = $this->createApiToken($user, ['units:read']);
+
+        $this->apiGet('/api/units?per_page[]=1', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['per_page']);
+    }
+
+    public function test_pagination_accepts_the_full_strict_integer_range(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+
+        for ($i = 0; $i < 30; $i++) {
+            Unit::create(['name' => "Child {$i}", 'parent_id' => $unit->id]);
+        }
+
+        $user = User::first();
+        $token = $this->createApiToken($user, ['units:read']);
+
+        $one = $this->apiGet('/api/units?per_page=1', $token)->assertOk();
+        $this->assertSame(1, $one->json('meta.per_page'));
+        $this->assertCount(1, $one->json('data'));
+        $this->assertSame(31, $one->json('meta.total'));
+
+        $hundred = $this->apiGet('/api/units?per_page=100', $token)->assertOk();
+        $this->assertSame(100, $hundred->json('meta.per_page'));
+        $this->assertCount(31, $hundred->json('data'));
+
+        // Omitting the parameter still uses the endpoint default (15).
+        $default = $this->apiGet('/api/units', $token)->assertOk();
+        $this->assertSame(15, $default->json('meta.per_page'));
+        $this->assertCount(15, $default->json('data'));
+    }
+
+    public function test_pagination_adds_links_without_changing_data_and_meta(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+
+        for ($i = 0; $i < 30; $i++) {
+            Unit::create(['name' => "Child {$i}", 'parent_id' => $unit->id]);
+        }
+
+        $user = User::first();
+        $token = $this->createApiToken($user, ['units:read']);
+
+        $response = $this->apiGet('/api/units?per_page=15&page=1', $token)->assertOk();
+
+        $response->assertJsonStructure([
+            'data',
+            'links' => ['first', 'last', 'prev', 'next'],
+            'meta' => ['current_page', 'last_page', 'per_page', 'total'],
+        ]);
+
+        $this->assertCount(15, $response->json('data'));
+        $this->assertSame(1, $response->json('meta.current_page'));
+        $this->assertSame(3, $response->json('meta.last_page'));
+        $this->assertSame(15, $response->json('meta.per_page'));
+        $this->assertSame(31, $response->json('meta.total'));
+
+        $links = $response->json('links');
+        $this->assertNull($links['prev']);
+        $this->assertSame(1, (int) $this->queryValue($links['first'], 'page'));
+        $this->assertSame(2, (int) $this->queryValue($links['next'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($links['last'], 'page'));
+        // Links keep the caller's window/filters so following one is safe.
+        $this->assertSame('15', $this->queryValue($links['next'], 'per_page'));
+    }
+
+    public function test_pagination_links_are_correct_on_the_middle_and_last_pages(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+
+        for ($i = 0; $i < 30; $i++) {
+            Unit::create(['name' => "Child {$i}", 'parent_id' => $unit->id]);
+        }
+
+        $user = User::first();
+        $token = $this->createApiToken($user, ['units:read']);
+
+        $middle = $this->apiGet('/api/units?per_page=15&page=2', $token)->assertOk();
+        $middle->assertJsonPath('meta.current_page', 2);
+        $this->assertCount(15, $middle->json('data'));
+
+        $middleLinks = $middle->json('links');
+        $this->assertSame(1, (int) $this->queryValue($middleLinks['first'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($middleLinks['last'], 'page'));
+        $this->assertSame(1, (int) $this->queryValue($middleLinks['prev'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($middleLinks['next'], 'page'));
+
+        $last = $this->apiGet('/api/units?per_page=15&page=3', $token)->assertOk();
+        $last->assertJsonPath('meta.current_page', 3);
+        $this->assertCount(1, $last->json('data'));
+
+        $lastLinks = $last->json('links');
+        $this->assertSame(1, (int) $this->queryValue($lastLinks['first'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($lastLinks['last'], 'page'));
+        $this->assertSame(2, (int) $this->queryValue($lastLinks['prev'], 'page'));
+        $this->assertNull($lastLinks['next']);
+    }
+
+    public function test_pagination_default_and_scope_are_unchanged(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['organization']);
+
+        for ($i = 0; $i < 15; $i++) {
+            Unit::create(['name' => "Visible {$i}", 'parent_id' => $unit->id]);
+        }
+
+        for ($i = 0; $i < 5; $i++) {
+            Unit::create(['name' => "Hidden {$i}"]);
+        }
+
+        $user = User::first();
+        $token = $this->createApiToken($user, ['units:read']);
+
+        $default = $this->apiGet('/api/units', $token)->assertOk();
+        $this->assertSame(15, $default->json('meta.per_page'));
+        $this->assertSame(16, $default->json('meta.total'));
+        $this->assertCount(15, $default->json('data'));
+
+        // Pagination never widens the fail-closed unit scope.
+        $pageTwo = $this->apiGet('/api/units?per_page=15&page=2', $token)->assertOk();
+        $this->assertCount(1, $pageTwo->json('data'));
+
+        $this->apiGet('/api/units?per_page=100', $token)
+            ->assertOk()
+            ->assertJsonPath('meta.per_page', 100);
+
+        $this->apiGet('/api/units?per_page=101', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['per_page']);
+    }
+
+    /**
+     * Read the value of one query-string key from a pagination URL.
+     */
+    private function queryValue(?string $url, string $key): ?string
+    {
+        if ($url === null) {
+            return null;
+        }
+
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+
+        return isset($query[$key]) ? (string) $query[$key] : null;
     }
 
     /**

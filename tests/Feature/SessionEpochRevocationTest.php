@@ -1,8 +1,11 @@
 <?php
 
+use App\Listeners\StoreSessionEpoch;
+use App\Models\Person;
 use App\Models\Unit;
 use App\Models\User;
 use Database\Seeders\PermissionSeeder;
+use Illuminate\Auth\Events\Login;
 use Illuminate\Auth\SessionGuard;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Session;
@@ -339,4 +342,202 @@ test('login writes the live epoch into the session', function () {
         ->assertHasNoErrors();
 
     expect(session('session_epoch'))->toBe(3);
+});
+
+/**
+ * Drive `users.index::delete()` for a target, the way the UI does.
+ */
+function epochDeleteUser(TestCase $test, User $actor, User $target): void
+{
+    epochFreshSessionStore();
+
+    $test->actingAs($actor);
+
+    Livewire::actingAs($actor)
+        ->test('users.index')
+        ->call('delete', $target->id);
+}
+
+/**
+ * Drive `users.index::restore()` for a target, the way the UI does.
+ */
+function epochRestoreUser(TestCase $test, User $actor, User $target): void
+{
+    epochFreshSessionStore();
+
+    $test->actingAs($actor);
+
+    Livewire::actingAs($actor)
+        ->test('users.index')
+        ->call('restore', $target->id);
+}
+
+/**
+ * Issue #2213 — deactivation must not leave a sleeping web session behind.
+ *
+ * `delete()` soft-deletes the account, but the browser keeps its session row
+ * and remember-me cookie; before this fix both became valid again the moment
+ * an admin called `restore()`. The fix bumps `session_epoch` and clears
+ * `remember_token` in the same transaction, before the soft delete.
+ */
+test('#2213: deactivating a user bumps the epoch and clears the remember token', function () {
+    epochUseDriver(['session.driver' => 'database']);
+
+    $role = Role::create(['name' => 'operator', 'label' => 'اپراتور']);
+    [$actor, $unit] = epochMakeActor();
+    $target = epochMakeTarget($role, [$unit]);
+
+    $target->forceFill(['remember_token' => 'remember-the-victim'])->save();
+
+    epochDeleteUser($this, $actor, $target);
+
+    $trashed = User::withTrashed()->find($target->id);
+
+    expect($trashed->trashed())->toBeTrue()
+        ->and($trashed->session_epoch)->toBe(1)
+        ->and($trashed->remember_token)->toBeNull();
+
+    // Assert the database, not only the component state: a save after the
+    // soft delete passes through the soft-delete scope and matches zero rows.
+    $this->assertDatabaseHas('users', [
+        'id' => $target->id,
+        'session_epoch' => 1,
+        'remember_token' => null,
+    ]);
+});
+
+test('#2213: a session minted before deactivation stays dead after restore', function () {
+    epochUseDriver(['session.driver' => 'database']);
+
+    $role = Role::create(['name' => 'operator', 'label' => 'اپراتور']);
+    [$actor, $unit] = epochMakeActor();
+    $target = epochMakeTarget($role, [$unit]);
+
+    $sessionId = epochCraftSession($this, 'epochdeactivateda', $target, 0);
+
+    epochDeleteUser($this, $actor, $target);
+    epochRestoreUser($this, $actor, $target);
+
+    expect($target->fresh()->trashed())->toBeFalse();
+
+    epochGet($this, '/dashboard', $sessionId)->assertRedirect(route('login'));
+});
+
+test('#2213: a remember-me cookie minted before deactivation cannot authenticate after restore', function () {
+    epochUseDriver(['session.driver' => 'database']);
+
+    $role = Role::create(['name' => 'operator', 'label' => 'اپراتور']);
+    [$actor, $unit] = epochMakeActor();
+    $target = epochMakeTarget($role, [$unit]);
+
+    $target->forceFill(['remember_token' => 'recaller-of-the-victim'])->save();
+
+    $guard = app('auth')->guard('web');
+    $recallerName = $guard->getRecallerName();
+    $recaller = $target->id.'|'.$target->remember_token.'|'
+        .$guard->hashPasswordForCookie($target->password);
+
+    epochDeleteUser($this, $actor, $target);
+    epochRestoreUser($this, $actor, $target);
+
+    expect($target->fresh()->trashed())->toBeFalse();
+
+    // No session cookie: the request can only authenticate through the
+    // recaller cookie. A cleared remember token must make it inert.
+    app('session.store')->flush();
+    app('auth')->forgetGuards();
+
+    $this->withCookie($recallerName, $recaller)
+        ->get('/dashboard')
+        ->assertRedirect(route('login'));
+});
+
+/**
+ * Issue #2136 — the listener is registered by Laravel's event discovery, not
+ * by a hand-maintained `EventServiceProvider::$listen` map. Assert on the raw
+ * map: `getListeners()` resolves each entry into a Closure.
+ */
+test('StoreSessionEpoch is discovered for the Login event', function () {
+    $listeners = app('events')->getRawListeners()[Login::class] ?? [];
+
+    expect($listeners)->toContain(StoreSessionEpoch::class.'@handle');
+});
+
+/**
+ * Issue #2263 — re-binding the account to another person (`users.n_code`)
+ * must end every existing web session of the previous identity.
+ */
+test('#2263: changing n_code bumps the epoch, clears remember-me and kills the session', function () {
+    epochUseDriver(['session.driver' => 'database']);
+
+    $role = Role::create(['name' => 'rebind_operator', 'label' => 'اپراتور بازبستن']);
+    [$actor, $unit] = epochMakeActor();
+    $target = epochMakeTarget($role, [$unit]);
+    Person::factory()->create(['n_code' => '7010000001', 'u_id' => $unit->id]);
+    $target->forceFill(['n_code' => '7010000001', 'remember_token' => 'remember-of-old-holder'])->save();
+
+    $newNCode = '7010000002';
+    Person::factory()->create(['n_code' => $newNCode, 'u_id' => $unit->id]);
+
+    $sessionId = epochCraftSession($this, 'epochncodea', $target, 0);
+
+    epochFreshSessionStore();
+    $this->actingAs($actor);
+
+    Livewire::actingAs($actor)
+        ->test('users.index')
+        ->set('editing_user_id', $target->id)
+        ->set('n_code', $newNCode)
+        ->set('role_ids', [$role->id])
+        ->set('unit_ids', [$unit->id])
+        ->set('confirmPassword', 'password')
+        ->call('updateUser')
+        ->assertHasNoErrors();
+
+    $fresh = $target->fresh();
+
+    expect($fresh->n_code)->toBe($newNCode)
+        ->and($fresh->session_epoch)->toBe(1)
+        ->and($fresh->remember_token)->toBeNull();
+
+    $this->assertDatabaseHas('users', [
+        'id' => $target->id,
+        'n_code' => $newNCode,
+        'session_epoch' => 1,
+        'remember_token' => null,
+    ]);
+
+    epochGet($this, '/dashboard', $sessionId)->assertRedirect(route('login'));
+});
+
+test('#2263: changing n_code together with removing a membership bumps the epoch exactly once', function () {
+    epochUseDriver(['session.driver' => 'database']);
+
+    $role = Role::create(['name' => 'rebind_operator2', 'label' => 'اپراتور بازبستن ۲']);
+    [$actor, $unit] = epochMakeActor();
+    $target = epochMakeTarget($role, [$unit]);
+    Person::factory()->create(['n_code' => '7010000011', 'u_id' => $unit->id]);
+    $target->forceFill(['n_code' => '7010000011', 'remember_token' => 'remember-of-old-holder'])->save();
+
+    $newNCode = '7010000012';
+    Person::factory()->create(['n_code' => $newNCode, 'u_id' => $unit->id]);
+
+    epochFreshSessionStore();
+    $this->actingAs($actor);
+
+    Livewire::actingAs($actor)
+        ->test('users.index')
+        ->set('editing_user_id', $target->id)
+        ->set('n_code', $newNCode)
+        ->set('role_ids', [$role->id])
+        ->set('unit_ids', [])
+        ->set('confirmPassword', 'password')
+        ->call('updateUser')
+        ->assertHasNoErrors();
+
+    $fresh = $target->fresh();
+
+    expect($fresh->n_code)->toBe($newNCode)
+        ->and($fresh->session_epoch)->toBe(1)
+        ->and($fresh->remember_token)->toBeNull();
 });

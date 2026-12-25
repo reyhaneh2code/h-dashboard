@@ -122,19 +122,10 @@ test('person import requires manage_personnel inside the component', function ()
     $kargoziniUser = User::factory()->create();
     $kargoziniUser->givePermissionTo('kargozini');
 
-    $csvContent = "n_code\tf_name\tl_name\tt_id\te_id\ts_id\tr_id\tu_id\n";
-    $csvContent .= "9876543210\tعلی\tرضایی\t{$this->tahsil->id}\t{$this->estekhdam->id}\t{$this->semat->id}\t{$this->radif->id}\t".$this->unit->id."\n";
-    $file = UploadedFile::fake()->createWithContent('persons.csv', $csvContent);
-
+    // #2342: the wizard now authorizes on boot, so the read-only preview is
+    // already refused at mount (and on every subsequent update request).
     Livewire::actingAs($kargoziniUser)
         ->test('kargozini.import-persons.import-persons')
-        ->set('file', $file)
-        ->call('importPreview')
-        ->assertForbidden();
-
-    Livewire::actingAs($kargoziniUser)
-        ->test('kargozini.import-persons.import-persons')
-        ->call('confirmImport')
         ->assertForbidden();
 
     $this->assertDatabaseMissing('persons', ['n_code' => '9876543210']);
@@ -751,19 +742,10 @@ test('hardware import requires manage_hardware inside the component', function (
     $readOnlyUser = User::factory()->create();
     $readOnlyUser->givePermissionTo('kargozini');
 
-    $csvContent = "n_code\tpc_name\ttype\tos\tcpu\tram\thdd\tmac\n";
-    $csvContent .= "1234567890\tPC-NEW\tpc\tWindows 11\tIntel i7\t16384\tSSD 512GB\t11:22:33:44:55:66\n";
-    $file = UploadedFile::fake()->createWithContent('hardware.csv', $csvContent);
-
+    // #2342: the wizard now authorizes on boot, so the read-only preview is
+    // already refused at mount (and on every subsequent update request).
     Livewire::actingAs($readOnlyUser)
         ->test('hardware.import-hardware.import-hardware')
-        ->set('file', $file)
-        ->call('importPreview')
-        ->assertForbidden();
-
-    Livewire::actingAs($readOnlyUser)
-        ->test('hardware.import-hardware.import-hardware')
-        ->call('confirmImport')
         ->assertForbidden();
 
     $this->assertDatabaseMissing('hardwares', ['pc_name' => 'PC-NEW']);
@@ -811,7 +793,7 @@ function issue1678ConfirmWithSwappedFile(
         ->assertSet('showPreview', true);
 
     $token = (string) $livewire->get('previewToken');
-    $payload = ImportPreviewStore::get($token);
+    $payload = ImportPreviewStore::get($token, $user->id);
     $results = $livewire->get('importResults');
 
     $livewire->set('file', $swapped);
@@ -906,7 +888,7 @@ test('uploading a new hardware file clears the previous preview', function () {
         ->assertSet('importResults', null)
         ->assertSet('rowActions', []);
 
-    expect(ImportPreviewStore::get($token))->toBeNull();
+    expect(ImportPreviewStore::get($token, $this->user->id))->toBeNull();
 });
 
 test('uploading a new person file clears the previous preview', function () {
@@ -930,7 +912,7 @@ test('uploading a new person file clears the previous preview', function () {
         ->assertSet('importResults', null)
         ->assertSet('rowActions', []);
 
-    expect(ImportPreviewStore::get($token))->toBeNull();
+    expect(ImportPreviewStore::get($token, $this->user->id))->toBeNull();
 });
 
 test('confirm fails closed when the cached preview has no file hash', function () {
@@ -941,6 +923,7 @@ test('confirm fails closed when the cached preview has no file hash', function (
     // when this one lands. It has no `file_hash`, so confirm must refuse.
     $token = (string) Str::uuid();
     Cache::put(ImportPreviewStore::key($token), [
+        'owner_id' => $this->user->id,
         'created' => 1,
         'updated' => 0,
         'skipped' => 0,

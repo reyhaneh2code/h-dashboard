@@ -9,8 +9,10 @@ use App\Services\AccessService;
 use App\Support\RoleGuard;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Session;
 use Livewire\Livewire;
 use ReflectionMethod;
@@ -82,6 +84,80 @@ test('users index renders and filters results', function () {
         ->set('search', 'کاربر دوم')
         ->assertSee('کاربر دوم')
         ->assertDontSee('کاربر دیگر');
+});
+
+test('#2407: users listing starts with an empty search and no hidden password field', function () {
+    foreach ([
+        ['1112223334', 'کاربر', 'دیگر'],
+        ['2223334445', 'کاربر', 'دوم'],
+    ] as [$nCode, $fName, $lName]) {
+        Person::create([
+            'n_code' => $nCode,
+            'f_name' => $fName,
+            'l_name' => $lName,
+            'u_id' => $this->unit->id,
+            's_id' => 1, 't_id' => 1, 'e_id' => 1, 'r_id' => 1,
+        ]);
+        User::factory()->create(['n_code' => $nCode]);
+    }
+
+    $otherUnit = Unit::create(['name' => 'واحد دیگر']);
+    Person::create([
+        'n_code' => '5550001112',
+        'f_name' => 'کاربر',
+        'l_name' => 'بیرون',
+        'u_id' => $otherUnit->id,
+        's_id' => 1, 't_id' => 1, 'e_id' => 1, 'r_id' => 1,
+    ]);
+    User::factory()->create(['n_code' => '5550001112']);
+
+    $component = Livewire::actingAs($this->admin)
+        ->test('users.index')
+        ->assertSet('search', '')
+        ->assertSee('کاربر دیگر')
+        ->assertSee('کاربر دوم')
+        ->assertDontSee('کاربر بیرون')
+        ->assertSeeHtml('autocomplete="off"')
+        ->assertDontSeeHtml('type="password"');
+
+    $component->set('showPasswordConfirmModal', true)
+        ->assertSeeHtml('type="password"');
+
+    $component->set('showPasswordConfirmModal', false)
+        ->set('search', 'کاربر دیگر')
+        ->assertSee('کاربر دیگر')
+        ->assertDontSee('کاربر دوم');
+});
+
+test('users search and status filter reset pagination to page one', function () {
+    foreach ([
+        ['1112223334', 'یکتا'],
+        ['2223334445', 'دوم'],
+    ] as [$nCode, $lName]) {
+        Person::create([
+            'n_code' => $nCode,
+            'f_name' => 'جستجو',
+            'l_name' => $lName,
+            'u_id' => $this->unit->id,
+            's_id' => 1, 't_id' => 1, 'e_id' => 1, 'r_id' => 1,
+        ]);
+        User::factory()->create(['n_code' => $nCode]);
+    }
+
+    $this->actingAs($this->admin);
+
+    Livewire::test('users.index')
+        ->set('perPage', 1)
+        ->call('gotoPage', 2)
+        ->set('search', 'یکتا')
+        ->assertViewHas('users', fn ($p) => $p->currentPage() === 1 && $p->total() === 1)
+        ->assertSee('جستجو یکتا');
+
+    Livewire::test('users.index')
+        ->set('perPage', 1)
+        ->call('gotoPage', 2)
+        ->set('filterStatus', 'all')
+        ->assertViewHas('users', fn ($p) => $p->currentPage() === 1);
 });
 
 test('create user persists data and assigns roles', function () {
@@ -798,6 +874,134 @@ test('#1030: both password-change paths revoke all of an account\'s tokens', fun
         ->call('changePassword');
 
     expect($targetB->tokens()->count())->toBe(0);
+});
+
+// ──────────────────────────────────────────────
+// Issue #2210 — deactivation revokes the target's API tokens
+// ──────────────────────────────────────────────
+
+test('#2210: deactivating a user revokes every API token', function () {
+    $target = users1030Target($this->unit, '2210000001');
+    $flutterId = $target->createToken('flutter-app')->accessToken->id;
+    $mapId = $target->createToken('map-dashboard')->accessToken->id;
+
+    Livewire::actingAs($this->admin)->test('users.index')
+        ->call('delete', $target->id);
+
+    $this->assertSoftDeleted($target);
+    $this->assertDatabaseMissing('personal_access_tokens', ['id' => $flutterId]);
+    $this->assertDatabaseMissing('personal_access_tokens', ['id' => $mapId]);
+    expect($target->tokens()->count())->toBe(0);
+});
+
+test('#2210: a token issued before deactivation stays dead after re-activation', function () {
+    $target = users1030Target($this->unit, '2210000002');
+    $plainTextToken = $target->createToken('flutter-app')->plainTextToken;
+
+    Livewire::actingAs($this->admin)->test('users.index')
+        ->call('delete', $target->id);
+
+    Livewire::actingAs($this->admin)->test('users.index')
+        ->call('restore', $target->id);
+
+    expect($target->fresh()->trashed())->toBeFalse();
+
+    // A real request boots a fresh auth guard; forget the Livewire test guard
+    // so the Bearer token (not the admin's cached session user) is resolved.
+    $this->app['auth']->forgetGuards();
+
+    $this->withHeaders([
+        'Authorization' => 'Bearer '.$plainTextToken,
+        'Accept' => 'application/json',
+    ])->getJson('/api/user')->assertUnauthorized();
+});
+
+test('#2210: an aborted deactivation transaction leaves tokens intact', function () {
+    $this->admin->assignRole('admin');
+    $tokenId = $this->admin->createToken('flutter-app')->accessToken->id;
+
+    // Mirrors users.index::delete(): the guard runs before the revoke in the
+    // same closure, so an abort (#1663) must not strand a revoked token.
+    expect(fn () => DB::transaction(function (): void {
+        RoleGuard::assertAdminUserSurvives($this->admin);
+        $this->admin->tokens()->delete();
+    }))->toThrow(HttpException::class);
+
+    $this->assertDatabaseHas('personal_access_tokens', ['id' => $tokenId]);
+});
+
+test('#2210: the backfill migration only clears tokens of already-deactivated users', function () {
+    $trashed = users1030Target($this->unit, '2210000003');
+    $trashed->createToken('flutter-app');
+    $trashed->delete();
+
+    $active = users1030Target($this->unit, '2210000004');
+    $activeTokenId = $active->createToken('flutter-app')->accessToken->id;
+
+    // The migration already ran during RefreshDatabase's fresh migrate; run
+    // its backfill again against the rows seeded above.
+    $migration = require database_path('migrations/2026_12_11_000001_delete_tokens_of_deactivated_users.php');
+    $migration->up();
+
+    expect($trashed->tokens()->count())->toBe(0);
+    $this->assertDatabaseHas('personal_access_tokens', ['id' => $activeTokenId]);
+});
+
+// ──────────────────────────────────────────────
+// Issue #2252 — target-row lock, trashed refresh, defensive restore
+// ──────────────────────────────────────────────
+
+test('#2252: refresh refuses a trashed holder without minting a token', function () {
+    $target = users1030Target($this->unit, '2252000001');
+    $token = $target->createToken('flutter-app', ['notifications:read'])->accessToken;
+
+    // Inside the last hour of its 24h life, so the route accepts the row.
+    DB::table('personal_access_tokens')->where('id', $token->id)->update([
+        'created_at' => now()->subMinutes(1380),
+        'expires_at' => now()->addMinutes(60),
+    ]);
+
+    // Deactivate without going through delete(): the token row survives, which
+    // is exactly the state a token minted by a racing path would leave behind.
+    $target->delete();
+
+    $target = User::withTrashed()->findOrFail($target->id);
+    $target->withAccessToken($token->fresh());
+
+    $request = Request::create('/api/token/refresh', 'POST', server: [
+        'HTTP_ACCEPT' => 'application/json',
+    ]);
+    $request->setUserResolver(fn () => $target);
+
+    // The `auth:sanctum` guard normally rejects a soft-deleted holder, so this
+    // invokes the route closure directly to pin the defence-in-depth re-check
+    // that runs after the users-row lock and before the mint.
+    $route = collect(Route::getRoutes()->getRoutes())->first(
+        fn ($route): bool => $route->uri() === 'api/token/refresh'
+            && in_array('POST', $route->methods(), true)
+    );
+    expect($route)->not->toBeNull();
+
+    $response = app()->call($route->getAction('uses'), ['request' => $request]);
+
+    expect($response->getStatusCode())->toBe(401);
+    expect($target->tokens()->count())->toBe(1);
+});
+
+test('#2252: restore clears a token that survived on the trashed account', function () {
+    $target = users1030Target($this->unit, '2252000002');
+
+    // Soft-delete directly, bypassing delete()'s token cleanup, then mint on
+    // the trashed model: a token that raced (or outlived) deactivation.
+    $target->delete();
+    $target->createToken('flutter-app');
+    expect($target->tokens()->count())->toBe(1);
+
+    Livewire::actingAs($this->admin)->test('users.index')
+        ->call('restore', $target->id);
+
+    expect($target->fresh()->trashed())->toBeFalse();
+    expect($target->tokens()->count())->toBe(0);
 });
 
 // Issue #1028: the account-to-person binding itself is a scope boundary.
@@ -1686,4 +1890,31 @@ test('#2047: a confirmation older than password_timeout prompts again', function
         ->assertSet('showPasswordConfirmModal', true);
 
     expect($target->fresh()->hasRole($role->name))->toBeFalse();
+});
+
+test('#2263: changing n_code requires recent password confirmation', function () {
+    Session::forget('auth.password_confirmed_at');
+
+    $role = Role::create(['name' => 'stepup_rebind', 'label' => 'بازبستن حساب']);
+    $target = users1030Target($this->unit, '9120000001');
+    $target->assignRole($role);
+
+    Person::create([
+        'n_code' => '9120000002',
+        'f_name' => 'شخص',
+        'l_name' => 'جدید',
+        'u_id' => $this->unit->id,
+        's_id' => 1, 't_id' => 1, 'e_id' => 1, 'r_id' => 1,
+    ]);
+
+    Livewire::actingAs($this->admin)
+        ->test('users.index')
+        ->call('edit', $target->id)
+        ->set('role_ids', [$role->id])
+        ->set('user_permissions', [])
+        ->set('n_code', '9120000002')
+        ->call('updateUser')
+        ->assertSet('showPasswordConfirmModal', true);
+
+    expect($target->fresh()->n_code)->toBe('9120000001');
 });

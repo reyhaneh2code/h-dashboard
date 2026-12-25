@@ -10,12 +10,22 @@ use Spatie\Permission\Models\Permission;
 
 return new class extends Component
 {
-    use ClampsPageSize;
     // #2075: the shared step-up gate from #2047 (never a second mechanism).
     use \App\Traits\ConfirmsPassword;
+    use ClampsPageSize;
     use PersianNormalizer;
     use Toast;
     use WithPagination;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): `mount()` alone is not enough —
+     * the table rows render from `with()`, and `mount()` does not run on
+     * `/livewire/update`. `boot()` re-authorizes on mount AND hydrate.
+     */
+    public function boot(): void
+    {
+        $this->authorize('manage_roles');
+    }
 
     public string $name;
 
@@ -48,6 +58,14 @@ return new class extends Component
     }
 
     /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updatedSearch(): void
+    {
+        $this->resetPage();
+    }
+
+    /**
      * The acting user, typed as the Eloquent model so static analysis can
      * resolve the role checks in RoleGuard (same shape as users.index).
      */
@@ -77,12 +95,20 @@ return new class extends Component
         \App\Support\RoleGuard::assertCriticalPermissionSurvives($permission);
 
         try {
-            // Issue #1823: capture the holders BEFORE the delete — the pivots
-            // cascade away with the permission, and deleting it strips the
-            // privilege from every holder, so their tokens must die with it.
-            $holderIds = $this->permissionHolderIds($permission);
+            // Issue #1823: deleting a permission strips the privilege from
+            // every holder, so their tokens must die with it.
+            //
+            // Issue #2327: holders are read INSIDE the transaction after the
+            // shared authorization lock is held — a concurrent assignment
+            // committed before the lock must be included in the revocation.
+            \Illuminate\Support\Facades\DB::transaction(function () use ($permission): void {
+                \App\Support\AuthorizationMutationLock::acquire();
+                $holderIds = $this->permissionHolderIds($permission);
 
-            \Illuminate\Support\Facades\DB::transaction(function () use ($permission, $holderIds): void {
+                // #2238: holders first, in id order, before the permission
+                // delete cascades the pivot rows
+                // (`authorization lock → users → pivot → tokens`).
+                $this->lockHolderIds($holderIds);
                 $permission->delete();
                 $this->revokeTokensForUserIds($holderIds);
             });
@@ -197,10 +223,31 @@ return new class extends Component
             $this->verifyPasswordConfirmation();
         }
 
-        $holderIds = $nameChanged ? $this->permissionHolderIds($permission) : [];
+        $permissionId = (int) $permission->getKey();
 
         try {
-            \Illuminate\Support\Facades\DB::transaction(function () use ($permission, $holderIds): void {
+            \Illuminate\Support\Facades\DB::transaction(function () use ($permissionId): void {
+                \App\Support\AuthorizationMutationLock::acquire();
+
+                // #2412: re-read the actor and permission under the lock and
+                // re-take both guards so a concurrent admin edit cannot race
+                // the pre-transaction snapshot.
+                $actor = \App\Models\User::query()->findOrFail($this->actor()->id);
+                $permission = Permission::query()->findOrFail($permissionId);
+
+                \App\Support\RoleGuard::assertCanMutatePermission($actor, $permission, $this->name);
+                \App\Support\RoleGuard::assertCriticalPermissionKeepsItsName($permission, $this->name);
+
+                // #2327: re-read the current name and holders INSIDE the
+                // transaction after the shared authorization lock is held, so
+                // a concurrent rename/assignment cannot be missed.
+                $currentName = $permission->name;
+                $revokesHolders = $currentName !== $this->name;
+                $holderIds = $revokesHolders ? $this->permissionHolderIds($permission) : [];
+
+                // #2238: lock the holders before the rename/delete-all, even
+                // when the set is empty for a label-only edit.
+                $this->lockHolderIds($holderIds);
                 $permission->update(['name' => $this->name, 'label' => $this->label]);
                 $this->revokeTokensForUserIds($holderIds);
             });
@@ -208,6 +255,9 @@ return new class extends Component
             $this->success("$this->name بروزرسانی شد ", 'با موفقیت', position: 'toast-bottom');
             $this->reset();
             $this->modal = false;
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e) {
+            // #2412: an in-lock abort(403) must stay a 403, never a toast.
+            throw $e;
         } catch (\Exception $e) {
             $this->error('خطا در ویرایش', position: 'toast-bottom');
         }
@@ -242,6 +292,30 @@ return new class extends Component
             })
             ->pluck('users.id')
             ->all();
+    }
+
+    /**
+     * #2238 — lock the holder rows at the START of a revocation transaction.
+     *
+     * Login takes the same `users` row lock (#2224/#2238); locking the
+     * holders here, in `id` order, before any permission/pivot mutation makes
+     * the global order `users → pivot → tokens` on every path. Without this a
+     * permission delete could cascade the pivots first and then wait for a
+     * user row, deadlocking against `users.index::updateUser`.
+     *
+     * @param  array<int, int|string>  $userIds
+     */
+    private function lockHolderIds(array $userIds): void
+    {
+        if ($userIds === []) {
+            return;
+        }
+
+        \App\Models\User::withTrashed()
+            ->whereIn('id', $userIds)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->pluck('id');
     }
 
     /**
@@ -319,6 +393,8 @@ return new class extends Component
                 <x-input
                     placeholder="جستجو..."
                     wire:model.live.debounce="search"
+                    name="search"
+                    autocomplete="off"
                     clearable
                     icon="o-magnifying-glass"
                     class="w-full"
@@ -381,13 +457,18 @@ return new class extends Component
             این تغییر سطح دسترسی را تغییر می‌دهد. برای ادامه، رمز عبور حساب خود را دوباره وارد کنید.
         </p>
 
-        <x-input
-            label="رمز عبور"
-            type="password"
-            wire:model="confirmPassword"
-            icon="o-key"
-            autocomplete="current-password"
-        />
+        {{-- #2407: no hidden password input while this modal is closed — see
+             users/index for why (password-manager username autofill hits the
+             listing search box). --}}
+        @if($showPasswordConfirmModal)
+            <x-input
+                label="رمز عبور"
+                type="password"
+                wire:model="confirmPassword"
+                icon="o-key"
+                autocomplete="current-password"
+            />
+        @endif
 
         @error('confirmPassword') <span class="text-error text-sm">{{ $message }}</span> @enderror
 

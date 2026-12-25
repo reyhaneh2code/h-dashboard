@@ -10,10 +10,12 @@ use App\Models\User;
 use App\Services\AccessService;
 use App\Services\CacheInvalidationServiceInterface;
 use Database\Seeders\PermissionSeeder;
+use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Session;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\Concerns\InteractsWithApiTokens;
 use Tests\Support\Concerns\InteractsWithTestSetup;
 use Tests\TestCase;
@@ -66,6 +68,17 @@ class PersonApiTest extends TestCase
             ->assertJson(['data' => ['n_code' => $person->n_code]]);
     }
 
+    public function test_user_gets_404_for_person_outside_scope(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_personnel']);
+        $otherUnit = Unit::factory()->create();
+        $other = Person::factory()->create(['u_id' => $otherUnit->id]);
+        $token = $this->createApiToken($user, ['persons:read']);
+
+        // API audit: out-of-scope reads answer 404, not 403.
+        $this->apiGet("/api/persons/{$other->n_code}", $token)->assertNotFound();
+    }
+
     public function test_user_can_create_person(): void
     {
         ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
@@ -101,6 +114,125 @@ class PersonApiTest extends TestCase
         $response->assertStatus(200)
             ->assertJson(['data' => ['f_name' => 'Updated']]);
         $this->assertDatabaseHas('persons', ['n_code' => $person->n_code, 'f_name' => 'Updated']);
+    }
+
+    /**
+     * #2192: the five lookup ids are bigint FKs. Without `integer` a
+     * non-numeric or overflowing value reached the existence verifier and
+     * PostgreSQL raised `22P02`/`22003`, answered as a 500. These rules are
+     * shared with the Livewire form, so both write paths are pinned here.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function malformedLookupIdProvider(): array
+    {
+        return [
+            'non-numeric string' => ['abc'],
+            'overflowing integer' => ['9999999999999999999'],
+        ];
+    }
+
+    #[DataProvider('malformedLookupIdProvider')]
+    public function test_store_rejects_non_integer_lookup_ids(string $value): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+        $existing = Person::where('u_id', $unit->id)->firstOrFail();
+        $token = $this->createApiToken($user, ['persons:read', 'persons:write']);
+
+        $payload = [
+            'n_code' => '2192000001',
+            'f_name' => 'John',
+            'l_name' => 'Doe',
+            't_id' => $existing->t_id,
+            'e_id' => $existing->e_id,
+            's_id' => $existing->s_id,
+            'r_id' => $existing->r_id,
+            'u_id' => $unit->id,
+        ];
+
+        foreach (['t_id', 'e_id', 's_id', 'r_id', 'u_id'] as $field) {
+            $body = $payload;
+            $body[$field] = $value;
+
+            $this->apiPost('/api/persons', $body, $token)
+                ->assertStatus(422)
+                ->assertJsonValidationErrors($field);
+        }
+
+        $this->assertDatabaseMissing('persons', ['n_code' => '2192000001']);
+    }
+
+    #[DataProvider('malformedLookupIdProvider')]
+    public function test_update_rejects_non_integer_lookup_ids(string $value): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+        $person = Person::where('u_id', $unit->id)->firstOrFail();
+        $token = $this->createApiToken($user, ['persons:read', 'persons:write']);
+
+        foreach (['t_id', 'e_id', 's_id', 'r_id', 'u_id'] as $field) {
+            $this->apiPut("/api/persons/{$person->n_code}", [$field => $value], $token)
+                ->assertStatus(422)
+                ->assertJsonValidationErrors($field);
+        }
+
+        $this->assertSame($person->u_id, $person->fresh()->u_id);
+    }
+
+    /**
+     * #2218: `filter_var(true, FILTER_VALIDATE_INT)` returns `1`, so the raw
+     * `integer` rule accepts a JSON boolean; the loose `in_array(true, …)`
+     * scope check then matches ANY non-zero unit id and `Person::create()`
+     * binds `true` as the bigint `1`. Unit 1 is deliberately out of scope.
+     */
+    public function test_store_rejects_a_boolean_unit_id_with_422(): void
+    {
+        // Unit 1 exists (so post-fix 422 is the type rejection, not `exists`)
+        // but is outside the actor's scope: only the unit created below is
+        // accessible.
+        Unit::factory()->create(['id' => 1]);
+        $this->resyncSequence('units');
+
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+        $this->assertNotSame(1, $unit->id);
+
+        $existing = Person::where('u_id', $unit->id)->firstOrFail();
+        $token = $this->createApiToken($user, ['persons:read', 'persons:write']);
+
+        $this->apiPost('/api/persons', [
+            'n_code' => '2218000001',
+            'f_name' => 'John',
+            'l_name' => 'Doe',
+            't_id' => $existing->t_id,
+            'e_id' => $existing->e_id,
+            's_id' => $existing->s_id,
+            'r_id' => $existing->r_id,
+            'u_id' => true,
+        ], $token)->assertStatus(422)
+            ->assertJsonValidationErrors('u_id');
+
+        $this->assertDatabaseMissing('persons', ['n_code' => '2218000001']);
+    }
+
+    /**
+     * #2218: the update path shares the same hole — a boolean `u_id` passed
+     * validation and the loose scope check, moving the person into unit 1.
+     */
+    public function test_update_rejects_a_boolean_unit_id_with_422(): void
+    {
+        Unit::factory()->create(['id' => 1]);
+        $this->resyncSequence('units');
+
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+        $this->assertNotSame(1, $unit->id);
+
+        $person = Person::where('u_id', $unit->id)->firstOrFail();
+        $token = $this->createApiToken($user, ['persons:read', 'persons:write']);
+
+        $this->apiPut("/api/persons/{$person->n_code}", ['u_id' => true], $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('u_id');
+
+        $this->assertSame($unit->id, $person->fresh()->u_id);
     }
 
     /**
@@ -268,6 +400,65 @@ class PersonApiTest extends TestCase
         $this->assertStringContainsString('user account', (string) $response->json('message'));
         $this->assertStringContainsString('deactivated accounts included', (string) $response->json('message'));
         $this->assertDatabaseHas('persons', ['n_code' => $person->n_code]);
+    }
+
+    public function test_delete_person_still_maps_a_fk_violation_to_422(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+        $existingPerson = Person::first();
+
+        $person = Person::factory()->create([
+            'n_code' => '5656565656',
+            'u_id' => $unit->id,
+            't_id' => $existingPerson->t_id,
+            'e_id' => $existingPerson->e_id,
+            's_id' => $existingPerson->s_id,
+            'r_id' => $existingPerson->r_id,
+        ]);
+
+        // Simulate the #1720 race: a users row appears between the locked
+        // pre-check and DELETE, so the database rejects it with 23503.
+        Person::deleting(fn () => throw $this->fakeQueryException('23503'));
+
+        $token = $this->createApiToken($user, ['persons:read', 'persons:write']);
+        $response = $this->apiDelete("/api/persons/{$person->n_code}", $token);
+
+        $response->assertStatus(422);
+        $this->assertStringContainsString('user account', (string) $response->json('message'));
+        $this->assertDatabaseHas('persons', ['n_code' => $person->n_code]);
+    }
+
+    public function test_delete_person_does_not_map_non_fk_database_errors_to_422(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+        $existingPerson = Person::first();
+
+        $person = Person::factory()->create([
+            'n_code' => '5757575757',
+            'u_id' => $unit->id,
+            't_id' => $existingPerson->t_id,
+            'e_id' => $existingPerson->e_id,
+            's_id' => $existingPerson->s_id,
+            'r_id' => $existingPerson->r_id,
+        ]);
+
+        // A deadlock (40P01) or infrastructure failure is not "a user account
+        // is linked" — it must surface as a 500 instead of a misleading 422.
+        Person::deleting(fn () => throw $this->fakeQueryException('40P01'));
+
+        $token = $this->createApiToken($user, ['persons:read', 'persons:write']);
+        $response = $this->apiDelete("/api/persons/{$person->n_code}", $token);
+
+        $response->assertStatus(500);
+        $this->assertDatabaseHas('persons', ['n_code' => $person->n_code]);
+    }
+
+    private function fakeQueryException(string $sqlstate): QueryException
+    {
+        $previous = new \PDOException('simulated database failure: '.$sqlstate);
+        (new \ReflectionProperty(\Exception::class, 'code'))->setValue($previous, $sqlstate);
+
+        return new QueryException('pgsql', 'delete from "persons"', [], $previous);
     }
 
     public function test_create_person_requires_required_fields(): void
@@ -584,5 +775,175 @@ class PersonApiTest extends TestCase
         $expected = array_values(array_diff(Schema::getColumnListing('persons'), self::FOLDED));
 
         $this->assertEqualsCanonicalizing($expected, PersonController::PERSON_COLUMNS);
+    }
+
+    public function test_pagination_adds_links_without_changing_data_meta_or_scope(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+
+        for ($i = 0; $i < 24; $i++) {
+            Person::factory()->create(['u_id' => $unit->id]);
+        }
+
+        $otherUnit = Unit::factory()->create();
+        $outsiders = Person::factory()->count(5)->create(['u_id' => $otherUnit->id]);
+        $outsiderIds = $outsiders->pluck('id')->all();
+
+        $token = $this->createApiToken($user, ['persons:read']);
+
+        $first = $this->apiGet('/api/persons?per_page=10&page=1', $token)->assertOk();
+        $first->assertJsonStructure([
+            'data',
+            'links' => ['first', 'last', 'prev', 'next'],
+            'meta' => ['current_page', 'last_page', 'per_page', 'total'],
+        ]);
+
+        $this->assertCount(10, $first->json('data'));
+        $this->assertSame(1, $first->json('meta.current_page'));
+        $this->assertSame(3, $first->json('meta.last_page'));
+        $this->assertSame(10, $first->json('meta.per_page'));
+        $this->assertSame(25, $first->json('meta.total'));
+
+        $firstLinks = $first->json('links');
+        $this->assertNull($firstLinks['prev']);
+        $this->assertSame(1, (int) $this->queryValue($firstLinks['first'], 'page'));
+        $this->assertSame(2, (int) $this->queryValue($firstLinks['next'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($firstLinks['last'], 'page'));
+        $this->assertSame('10', $this->queryValue($firstLinks['next'], 'per_page'));
+
+        $middle = $this->apiGet('/api/persons?per_page=10&page=2', $token)->assertOk();
+        $middle->assertJsonPath('meta.current_page', 2);
+        $this->assertCount(10, $middle->json('data'));
+
+        $middleIds = collect($middle->json('data'))->pluck('id')->all();
+        $this->assertEmpty(array_intersect($middleIds, $outsiderIds));
+
+        $middleLinks = $middle->json('links');
+        $this->assertSame(1, (int) $this->queryValue($middleLinks['prev'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($middleLinks['next'], 'page'));
+
+        $last = $this->apiGet('/api/persons?per_page=10&page=3', $token)->assertOk();
+        $last->assertJsonPath('meta.current_page', 3);
+        $this->assertCount(5, $last->json('data'));
+        $this->assertNull($last->json('links.next'));
+        $this->assertSame(2, (int) $this->queryValue($last->json('links.prev'), 'page'));
+    }
+
+    public function test_pagination_default_size_max_and_authorization_are_unchanged(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+
+        for ($i = 0; $i < 24; $i++) {
+            Person::factory()->create(['u_id' => $unit->id]);
+        }
+
+        $token = $this->createApiToken($user, ['persons:read']);
+
+        $default = $this->apiGet('/api/persons', $token)->assertOk();
+        $this->assertSame(20, $default->json('meta.per_page'));
+        $this->assertSame(25, $default->json('meta.total'));
+        $this->assertCount(20, $default->json('data'));
+
+        $this->apiGet('/api/persons?per_page=100', $token)
+            ->assertOk()
+            ->assertJsonPath('meta.per_page', 100);
+
+        $this->apiGet('/api/persons?per_page=101', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['per_page']);
+
+        // Pagination is still behind the persons:read ability.
+        $withoutAbility = $this->createApiToken($user, ['tickets:read']);
+        $this->apiGet('/api/persons?per_page=10&page=2', $withoutAbility)
+            ->assertForbidden();
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function invalidPerPageProvider(): array
+    {
+        return [
+            'boolean true' => ['true'],
+            'float' => ['1.5'],
+            'quoted decimal' => ['"1.5"'],
+            'zero' => ['0'],
+            'negative' => ['-1'],
+            'malformed string' => ['abc'],
+            'scientific notation' => ['1e2'],
+        ];
+    }
+
+    /**
+     * T4 (#2211): persons use the same strict `per_page` contract as tickets
+     * and notifications, so a sloppy value is a 422 rather than a fallback.
+     */
+    #[DataProvider('invalidPerPageProvider')]
+    public function test_pagination_rejects_non_strict_per_page(string $value): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+
+        Person::factory()->create(['u_id' => $unit->id]);
+
+        $token = $this->createApiToken($user, ['persons:read']);
+        $countBefore = Person::count();
+
+        $this->apiGet('/api/persons?per_page='.urlencode($value), $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['per_page']);
+
+        $this->assertSame($countBefore, Person::count());
+    }
+
+    public function test_pagination_rejects_an_array_per_page(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+
+        Person::factory()->create(['u_id' => $unit->id]);
+
+        $token = $this->createApiToken($user, ['persons:read']);
+
+        $this->apiGet('/api/persons?per_page[]=1', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors(['per_page']);
+    }
+
+    public function test_pagination_accepts_the_full_strict_integer_range(): void
+    {
+        ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_personnel']);
+
+        for ($i = 0; $i < 24; $i++) {
+            Person::factory()->create(['u_id' => $unit->id]);
+        }
+
+        $token = $this->createApiToken($user, ['persons:read']);
+
+        $one = $this->apiGet('/api/persons?per_page=1', $token)->assertOk();
+        $this->assertSame(1, $one->json('meta.per_page'));
+        $this->assertCount(1, $one->json('data'));
+        $this->assertSame(25, $one->json('meta.total'));
+
+        $hundred = $this->apiGet('/api/persons?per_page=100', $token)->assertOk();
+        $this->assertSame(100, $hundred->json('meta.per_page'));
+        $this->assertCount(25, $hundred->json('data'));
+
+        // Omitting the parameter still uses the endpoint default (20).
+        $default = $this->apiGet('/api/persons', $token)->assertOk();
+        $this->assertSame(20, $default->json('meta.per_page'));
+        $this->assertCount(20, $default->json('data'));
+    }
+
+    /**
+     * Read the value of one query-string key from a pagination URL.
+     */
+    private function queryValue(?string $url, string $key): ?string
+    {
+        if ($url === null) {
+            return null;
+        }
+
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+
+        return isset($query[$key]) ? (string) $query[$key] : null;
     }
 }

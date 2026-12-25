@@ -77,6 +77,61 @@ class HardwareApiTest extends TestCase
             ->assertJsonStructure(['data', 'meta']);
     }
 
+    /**
+     * Issue #2152: `search[]=x` reached the typed filter scope as an array and
+     * raised a TypeError (500). It must be rejected as 422, like #1777.
+     */
+    public function test_list_rejects_array_search(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $token = $this->createApiToken($user, ['hardware:read']);
+
+        $this->apiGet('/api/hardware?search[]=x', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('search');
+    }
+
+    /**
+     * Issue #2152: `sort_dir[]=x` reached `strtolower()` as an array (500).
+     */
+    public function test_list_rejects_array_sort_dir(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $token = $this->createApiToken($user, ['hardware:read']);
+
+        $this->apiGet('/api/hardware?sort_dir[]=x', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('sort_dir');
+    }
+
+    /**
+     * Issue #2152: one array-valued filter (`type[]`) must be rejected as 422,
+     * not reach the typed `filterType(?string)` scope.
+     */
+    public function test_list_rejects_array_type(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $token = $this->createApiToken($user, ['hardware:read']);
+
+        $this->apiGet('/api/hardware?type[]=x', $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('type');
+    }
+
+    /**
+     * Issue #2152: a valid scalar filter is unchanged — the fix only rejects
+     * array input, it does not alter the valid-request contract.
+     */
+    public function test_list_accepts_valid_search(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $person = Person::first();
+        Hardware::create(['n_code' => $person->n_code, 'pc_name' => 'PC-001', 'type' => 'desktop']);
+
+        $token = $this->createApiToken($user, ['hardware:read']);
+        $this->apiGet('/api/hardware?search=PC-001', $token)->assertStatus(200);
+    }
+
     public function test_index_eager_loads_select_only_the_columns_the_response_uses(): void
     {
         ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
@@ -124,6 +179,32 @@ class HardwareApiTest extends TestCase
             ->assertJsonPath('data.0.person.n_code', $person->n_code)
             ->assertJsonPath('data.0.person.name', trim($person->f_name.' '.$person->l_name))
             ->assertJsonPath('data.0.person.unit', $unit->name);
+    }
+
+    public function test_nullable_hardware_columns_serialize_as_null(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $person = Person::first();
+        $hardware = Hardware::create(['n_code' => $person->n_code, 'pc_name' => 'PC-NULL']);
+
+        $nullable = [
+            'type', 'os', 'ip_valid', 'ip_local', 'mac', 'net_type', 'switch', 'port',
+            'vlan', 'motherboard', 'cpu', 'ram', 'hdd', 'comments',
+        ];
+
+        $token = $this->createApiToken($user, ['hardware:read']);
+
+        $list = $this->apiGet('/api/hardware', $token)->assertStatus(200);
+        foreach ($nullable as $field) {
+            $this->assertArrayHasKey($field, $list->json('data.0'));
+            $this->assertNull($list->json("data.0.{$field}"), "List {$field} must serialize as null.");
+        }
+
+        $show = $this->apiGet("/api/hardware/{$hardware->id}", $token)->assertStatus(200);
+        foreach ($nullable as $field) {
+            $this->assertArrayHasKey($field, $show->json('data'));
+            $this->assertNull($show->json("data.{$field}"), "Show {$field} must serialize as null.");
+        }
     }
 
     public function test_user_can_create_hardware(): void
@@ -209,6 +290,52 @@ class HardwareApiTest extends TestCase
             ->assertJsonPath('data.person.unit', $unit->name);
     }
 
+    /**
+     * F07: timestamps use the canonical `toISOString()` wire format — UTC,
+     * `Z` suffix and microseconds — while `clean_at` stays date-only.
+     */
+    public function test_show_uses_canonical_timestamps_and_keeps_clean_at_date_only(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $person = Person::first();
+        $hardware = Hardware::create([
+            'n_code' => $person->n_code,
+            'pc_name' => 'PC-F07-TIMESTAMPS',
+            'clean_at' => '2026-02-08',
+        ]);
+
+        $token = $this->createApiToken($user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$hardware->id}", $token)->assertOk();
+
+        $createdAt = (string) $response->json('data.created_at');
+        $updatedAt = (string) $response->json('data.updated_at');
+
+        $this->assertMatchesRegularExpression(
+            '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/',
+            $createdAt,
+        );
+        $this->assertMatchesRegularExpression(
+            '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/',
+            $updatedAt,
+        );
+        $this->assertSame($hardware->created_at->toISOString(), $createdAt);
+        $this->assertSame($hardware->updated_at->toISOString(), $updatedAt);
+
+        $this->assertSame('2026-02-08', $response->json('data.clean_at'));
+    }
+
+    public function test_user_gets_404_for_hardware_outside_scope(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $otherUnit = Unit::factory()->create();
+        $otherPerson = Person::factory()->create(['u_id' => $otherUnit->id]);
+        $hardware = Hardware::create(['n_code' => $otherPerson->n_code, 'pc_name' => 'HIDDEN-PC']);
+
+        $token = $this->createApiToken($user, ['hardware:read']);
+        // API audit: out-of-scope reads answer 404, not 403.
+        $this->apiGet("/api/hardware/{$hardware->id}", $token)->assertNotFound();
+    }
+
     public function test_user_can_delete_hardware(): void
     {
         ['user' => $user, 'unit' => $unit] = $this->createUserWithUnit(['manage_hardware']);
@@ -219,6 +346,70 @@ class HardwareApiTest extends TestCase
         $response = $this->apiDelete("/api/hardware/{$hardware->id}", $token);
 
         $response->assertStatus(200);
+        $this->assertDatabaseMissing('hardwares', ['id' => $hardware->id]);
+    }
+
+    public function test_destroy_returns_403_when_owner_person_is_missing(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $hardware = Hardware::create(['n_code' => '9999999999', 'pc_name' => 'ORPHAN-PC']);
+
+        $token = $this->createApiToken($user, ['hardware:read', 'hardware:write']);
+        $response = $this->apiDelete("/api/hardware/{$hardware->id}", $token);
+
+        $response->assertStatus(403)
+            ->assertJsonPath('message', 'Hardware record not accessible.');
+        $this->assertDatabaseHas('hardwares', ['id' => $hardware->id]);
+    }
+
+    /**
+     * #2174: a non-numeric `{hardware}` segment must be rejected by the route
+     * constraint (404), never reach implicit binding — PostgreSQL then fails the
+     * bigint comparison with SQLSTATE 22P02 and the API answers 500.
+     */
+    public function test_non_numeric_hardware_id_returns_404_on_read_routes(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $token = $this->createApiToken($user, ['hardware:read']);
+
+        // The literal `export` URL from the bug report.
+        $this->apiGet('/api/hardware/export', $token)->assertNotFound();
+        // 20 digits: passes `whereNumber` but overflows bigint (22003) — must also 404.
+        $this->apiGet('/api/hardware/99999999999999999999', $token)->assertNotFound();
+        // Numeric but missing: normal 404 from implicit binding.
+        $this->apiGet('/api/hardware/999999999', $token)->assertNotFound();
+    }
+
+    public function test_non_numeric_hardware_id_returns_404_on_write_routes(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $token = $this->createApiToken($user, ['hardware:read', 'hardware:write']);
+
+        $this->apiPut('/api/hardware/export', ['pc_name' => 'x'], $token)->assertNotFound();
+        $this->apiPatch('/api/hardware/export', ['pc_name' => 'x'], $token)->assertNotFound();
+        $this->apiDelete('/api/hardware/export', $token)->assertNotFound();
+        $this->apiPut('/api/hardware/99999999999999999999', ['pc_name' => 'x'], $token)->assertNotFound();
+        $this->apiDelete('/api/hardware/99999999999999999999', $token)->assertNotFound();
+    }
+
+    /**
+     * Regression control: the new `{hardware}` constraint must not swallow the
+     * sibling literal POST routes (`bulk-mark` / `bulk-delete`).
+     */
+    public function test_bulk_routes_still_resolve_with_hardware_constraint(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['manage_hardware']);
+        $person = Person::first();
+        $hardware = Hardware::create(['n_code' => $person->n_code, 'pc_name' => 'BULK-001', 'mark' => false]);
+
+        $token = $this->createApiToken($user, ['hardware:read', 'hardware:write']);
+
+        $this->apiPost('/api/hardware/bulk-mark', ['ids' => [$hardware->id], 'mark' => true], $token)
+            ->assertStatus(200);
+        $this->assertDatabaseHas('hardwares', ['id' => $hardware->id, 'mark' => true]);
+
+        $this->apiPost('/api/hardware/bulk-delete', ['ids' => [$hardware->id]], $token)
+            ->assertStatus(200);
         $this->assertDatabaseMissing('hardwares', ['id' => $hardware->id]);
     }
 

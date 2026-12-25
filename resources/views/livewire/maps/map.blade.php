@@ -2,14 +2,19 @@
 
 use Livewire\Component;
 
-return new class extends Component {
+return new class extends Component
+{
     public string $map_tile_template;
+
     public string $setview;
+
     public string $zoom;
 
     public function mount(): void
     {
-        $this->map_tile_template = config('map.tile_url_template', 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png');
+        // #2194: the tile URL is composed in config/map.php from the shared
+        // Gateway (or an explicit TILE_URL_TEMPLATE override). No local default.
+        $this->map_tile_template = (string) config('map.tile_url_template');
         $this->setview = '[36.558188, 48.716125]';
         $this->zoom = '8';
     }
@@ -71,12 +76,7 @@ return new class extends Component {
     #map {
         z-index: 0;
     }
-
-    .dark .leaflet-layer,
-    .dark .leaflet-control-zoom-in,
-    .dark .leaflet-control-zoom-out,
-    .dark .leaflet-control-attribution {
-        filter: invert(100%) hue-rotate(180deg) brightness(100%) contrast(100%);
-    }
+    /* Leaflet/control theming (tokens + dark tile filter) is centralized in
+       resources/css/app.css (#2393); this style block now only scopes z-index. */
 </style>
 @endassets

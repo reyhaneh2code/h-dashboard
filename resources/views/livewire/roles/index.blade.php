@@ -13,12 +13,22 @@ use Spatie\Permission\Models\Role;
 
 return new class extends Component
 {
-    use ClampsPageSize;
     // #2075: the shared step-up gate from #2047 (never a second mechanism).
     use \App\Traits\ConfirmsPassword;
+    use ClampsPageSize;
     use PersianNormalizer;
     use Toast;
     use WithPagination;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): `mount()` alone is not enough —
+     * the table rows render from `with()`, and `mount()` does not run on
+     * `/livewire/update`. `boot()` re-authorizes on mount AND hydrate.
+     */
+    public function boot(): void
+    {
+        $this->authorize('manage_roles');
+    }
 
     // تعریف صریح پروپرتی‌ها با مقدار اولیه
     public string $name = '';
@@ -69,6 +79,14 @@ return new class extends Component
     }
 
     /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updatedSearch(): void
+    {
+        $this->resetPage();
+    }
+
+    /**
      * The acting user, typed as the Eloquent model so static analysis can
      * resolve the role checks in RoleGuard (same shape as users.index).
      */
@@ -98,14 +116,26 @@ return new class extends Component
         RoleGuard::assertAdminRoleSurvives($role);
 
         try {
-            // Issue #1823: capture the holders BEFORE the delete — the
-            // `model_has_roles` rows cascade away with the role. Deleting a
-            // role strips its permissions from every holder, so their tokens
-            // must die with it; otherwise the invariant "token abilities =
-            // the holder's current abilities" breaks on delete.
-            $holderIds = $role->users()->pluck('users.id')->all();
+            // Issue #1823: deleting a role strips its permissions from every
+            // holder, so their tokens must die with it; otherwise the
+            // invariant "token abilities = the holder's current abilities"
+            // breaks on delete.
+            //
+            // Issue #2327: holders are read INSIDE the transaction after the
+            // shared authorization lock is held. Capturing them before the
+            // transaction let a concurrent assignment commit in between — the
+            // new holder's token kept the deleted role's abilities.
+            \Illuminate\Support\Facades\DB::transaction(function () use ($role): void {
+                \App\Support\AuthorizationMutationLock::acquire();
 
-            \Illuminate\Support\Facades\DB::transaction(function () use ($role, $holderIds): void {
+                $holderIds = $role->users()->pluck('users.id')->all();
+
+                // #2238: lock the holders FIRST, in id order, before the role
+                // delete cascades the pivot rows. Login locks the same users
+                // row, so every path now acquires locks in the same
+                // `authorization lock → users → pivot → tokens` order and
+                // cannot deadlock with `users.index::updateUser`.
+                $this->lockHolderIds($holderIds);
                 $role->delete();
                 $this->revokeTokensForUserIds($holderIds);
             });
@@ -173,7 +203,9 @@ return new class extends Component
         $role = Role::with('permissions')->findOrFail($id);
         $this->editingId = $id;
         $this->name = $role->name;
-        $this->label = $role->label;
+        // `roles.label` is nullable in the schema (rows that predate the
+        // column), so a NULL label must not reach this typed string.
+        $this->label = (string) $role->label;
 
         // تبدیل IDها به رشته برای سازگاری با x-choices
         $this->permissions = $role->permissions->pluck('name')->map(fn ($name) => (string) $name)->toArray();
@@ -216,12 +248,33 @@ return new class extends Component
         }
 
         // Issue #1823: a role's permission set is the source of its holders'
-        // token abilities. Capture it before the rewrite, plus the holder ids
-        // — the fan-out must stay scoped to THIS role, never org-wide.
-        $permissionsBefore = $role->permissions->pluck('name')->sort()->values()->all();
-        $holderIds = $role->users()->pluck('users.id')->all();
+        // token abilities. The fan-out must stay scoped to THIS role, never
+        // org-wide.
+        //
+        // Issue #2327: the before-set and holder ids are read INSIDE the
+        // transaction after the shared authorization lock is held, so a
+        // concurrent assignment or permission change cannot slip between the
+        // snapshot and the rewrite.
+        $roleId = (int) $role->getKey();
 
-        \Illuminate\Support\Facades\DB::transaction(function () use ($role, $permissionsBefore, $holderIds): void {
+        \Illuminate\Support\Facades\DB::transaction(function () use ($roleId): void {
+            \App\Support\AuthorizationMutationLock::acquire();
+
+            // #2412: re-read the actor and role under the lock and re-take the
+            // delegation ceiling/name guards before touching any pivot.
+            $actor = User::query()->findOrFail($this->actor()->id);
+            $role = Role::with('permissions')->findOrFail($roleId);
+
+            RoleGuard::assertCanMutateRole($actor, $role, $this->name, $this->permissions);
+            RoleGuard::assertAdminRoleKeepsItsName($role, $this->name);
+
+            $permissionsBefore = $role->permissions()->pluck('name')->sort()->values()->all();
+            $holderIds = $role->users()->pluck('users.id')->all();
+
+            // #2238: lock every holder before `syncPermissions()` (and even on
+            // a permission-neutral edit), so the lock order is uniformly
+            // `authorization lock → users → pivot → tokens`. See `lockHolderIds()`.
+            $this->lockHolderIds($holderIds);
             $role->update(['name' => $this->name, 'label' => $this->label]);
             $role->syncPermissions($this->permissions);
 
@@ -272,6 +325,30 @@ return new class extends Component
         }
 
         return false;
+    }
+
+    /**
+     * #2238 — lock the holder rows at the START of a revocation transaction.
+     *
+     * Login takes the same `users` row lock (#2224/#2238); locking the
+     * holders here, in `id` order, before any role/pivot mutation makes the
+     * global order `users → pivot → tokens` on every path. Without this a
+     * role/permission delete could cascade the pivots first and then wait for
+     * a user row, deadlocking against `users.index::updateUser`.
+     *
+     * @param  array<int, int|string>  $userIds
+     */
+    private function lockHolderIds(array $userIds): void
+    {
+        if ($userIds === []) {
+            return;
+        }
+
+        User::withTrashed()
+            ->whereIn('id', $userIds)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->pluck('id');
     }
 
     /**
@@ -338,6 +415,8 @@ return new class extends Component
                 <x-input
                     placeholder="جستجو..."
                     wire:model.live.debounce="search"
+                    name="search"
+                    autocomplete="off"
                     clearable
                     icon="o-magnifying-glass"
                     class="w-full"
@@ -406,13 +485,18 @@ return new class extends Component
             این تغییر سطح دسترسی را افزایش می‌دهد. برای ادامه، رمز عبور حساب خود را دوباره وارد کنید.
         </p>
 
-        <x-input
-            label="رمز عبور"
-            type="password"
-            wire:model="confirmPassword"
-            icon="o-key"
-            autocomplete="current-password"
-        />
+        {{-- #2407: no hidden password input while this modal is closed — see
+             users/index for why (password-manager username autofill hits the
+             listing search box). --}}
+        @if($showPasswordConfirmModal)
+            <x-input
+                label="رمز عبور"
+                type="password"
+                wire:model="confirmPassword"
+                icon="o-key"
+                autocomplete="current-password"
+            />
+        @endif
 
         @error('confirmPassword') <span class="text-error text-sm">{{ $message }}</span> @enderror
 

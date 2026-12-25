@@ -134,6 +134,48 @@ class TicketAttachmentDownloadTest extends TestCase
             ->assertStatus(302);
     }
 
+    // #2343: non-numeric / out-of-bigint path segments must 404 at route
+    // matching instead of reaching implicit binding and PostgreSQL's 22P02/22003.
+    public function test_non_numeric_ticket_id_is_not_found(): void
+    {
+        Storage::fake('local');
+        ['user' => $user, 'attachment' => $attachment] = $this->ticketWithAttachment();
+
+        $this->actingAs($user)
+            ->get("/tickets/abc/attachments/{$attachment->id}")
+            ->assertNotFound();
+    }
+
+    public function test_overflow_ticket_id_is_not_found(): void
+    {
+        Storage::fake('local');
+        ['user' => $user, 'attachment' => $attachment] = $this->ticketWithAttachment();
+
+        $this->actingAs($user)
+            ->get("/tickets/9999999999999999999/attachments/{$attachment->id}")
+            ->assertNotFound();
+    }
+
+    public function test_non_numeric_attachment_id_is_not_found(): void
+    {
+        Storage::fake('local');
+        ['user' => $user, 'ticket' => $ticket] = $this->ticketWithAttachment();
+
+        $this->actingAs($user)
+            ->get("/tickets/{$ticket->id}/attachments/abc")
+            ->assertNotFound();
+    }
+
+    public function test_overflow_attachment_id_is_not_found(): void
+    {
+        Storage::fake('local');
+        ['user' => $user, 'ticket' => $ticket] = $this->ticketWithAttachment();
+
+        $this->actingAs($user)
+            ->get("/tickets/{$ticket->id}/attachments/9999999999999999999")
+            ->assertNotFound();
+    }
+
     public function test_attachment_belonging_to_another_ticket_is_not_found(): void
     {
         Storage::fake('local');
@@ -240,6 +282,27 @@ class TicketAttachmentDownloadTest extends TestCase
             ->assertNotFound();
     }
 
+    /**
+     * #2200: a row written outside the app (direct SQL, a future caller) may
+     * carry path separators and quotes. The download header runs through the
+     * same normaliser, so the file still serves instead of throwing.
+     */
+    public function test_a_poisoned_stored_file_name_is_sanitised_in_the_download_header(): void
+    {
+        Storage::fake('local');
+        ['user' => $user, 'ticket' => $ticket, 'attachment' => $attachment] = $this->ticketWithAttachment(
+            'archive.zip',
+            'zip-bytes',
+        );
+
+        $attachment->update(['file_name' => 'nested/"archive".zip']);
+
+        $response = $this->actingAs($user)->get($this->webDownloadUrl($ticket, $attachment));
+
+        $response->assertOk();
+        $response->assertDownload('archive.zip');
+    }
+
     // ---------------------------------------------------------------------
     // API route (Sanctum token — the web route's `unit_context` would 302 the
     // app instead, so the Flutter client gets its own route)
@@ -262,6 +325,24 @@ class TicketAttachmentDownloadTest extends TestCase
 
         $this->apiGet($this->apiDownloadUrl($ticket, $attachment), $token)
             ->assertForbidden();
+    }
+
+    public function test_api_download_outside_the_unit_scope_is_not_found(): void
+    {
+        Storage::fake('local');
+
+        // The viewer belongs to a unit of its own; the ticket sits elsewhere.
+        $foreignUnit = Unit::factory()->create();
+
+        ['user' => $user, 'ticket' => $ticket, 'attachment' => $attachment] = $this->ticketWithAttachment(
+            unit: $foreignUnit,
+        );
+
+        $token = $this->createApiToken($user, ['tickets:read']);
+
+        // API audit: out-of-scope reads answer 404, not 403.
+        $this->apiGet($this->apiDownloadUrl($ticket, $attachment), $token)
+            ->assertNotFound();
     }
 
     public function test_api_download_returns_the_file(): void
@@ -289,6 +370,23 @@ class TicketAttachmentDownloadTest extends TestCase
 
         $response->assertHeader('X-Frame-Options', 'DENY');
         $response->assertHeaderMissing('Referrer-Policy');
+    }
+
+    /**
+     * #2186: invalid `{ticket}`/`{attachment}` segments are rejected by the
+     * route constraints (404), never passed to implicit binding.
+     */
+    public function test_api_download_rejects_invalid_segments_with_404(): void
+    {
+        Storage::fake('local');
+        ['user' => $user, 'ticket' => $ticket] = $this->ticketWithAttachment();
+        $token = $this->createApiToken($user, ['tickets:read']);
+
+        $this->apiGet("/api/tickets/{$ticket->id}/attachments/abc", $token)->assertNotFound();
+        $this->apiGet("/api/tickets/{$ticket->id}/attachments/9999999999999999999", $token)->assertNotFound();
+        // Numeric but missing: normal 404 from implicit binding.
+        $this->apiGet("/api/tickets/{$ticket->id}/attachments/999999", $token)->assertNotFound();
+        $this->apiGet('/api/tickets/abc/attachments/1', $token)->assertNotFound();
     }
 
     // ---------------------------------------------------------------------

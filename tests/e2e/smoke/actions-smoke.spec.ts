@@ -63,15 +63,30 @@ test.describe('smoke — main journeys (actions, not just loads)', () => {
     }
   });
 
-  test('GIS map renders and the hardware layer toggle reacts', async ({ page }) => {
+  test('GIS map renders the disease-only page and the disease layer toggle reacts', async ({ page }) => {
     await page.goto('/map');
     await page.waitForLoadState('domcontentloaded');
     await expect(page.locator('#map')).toBeVisible();
     await expect(page.locator('.leaflet-container').first()).toBeVisible({ timeout: 15000 });
 
-    await page.getByRole('button', { name: /سخت‌افزار/ }).click();
-    await page.waitForTimeout(2000);
-    // The toggle reacted and the map stayed healthy.
+    // #2432: /map is disease-only — the general GIS layer toggles are gone.
+    await expect(page.locator('#disease-controls')).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('#disease-layer-toggle')).toHaveClass(/btn-primary/);
+    await expect(
+      page.locator('#map-container').getByRole('button', { name: /واحدها|سخت‌افزار|تیکت‌ها/ }),
+    ).toHaveCount(0);
+
+    // Turning the disease layer off hides its controls; the map stays healthy.
+    await page.locator('#disease-layer-toggle').click();
+    await expect(page.locator('#disease-controls')).toBeHidden();
+    await expect(page.locator('#disease-layer-toggle')).not.toHaveClass(/btn-primary/);
+    await expect(page.locator('.leaflet-container').first()).toBeVisible();
+
+    // Turning it back on restores the controls, active state and summary.
+    await page.locator('#disease-layer-toggle').click();
+    await expect(page.locator('#disease-controls')).toBeVisible();
+    await expect(page.locator('#disease-layer-toggle')).toHaveClass(/btn-primary/);
+    await expect(page.locator('#disease-summary')).toContainText('موارد');
     await expect(page.locator('.leaflet-container').first()).toBeVisible();
   });
 
@@ -132,9 +147,10 @@ test.describe('smoke — main journeys (actions, not just loads)', () => {
   });
 
   test('disease case create end-to-end (new patient + case)', async ({ page }) => {
-    // No cases are seeded, so the list leg cannot assert rows — the real
-    // journey is the create form: new patient inline (the kodMelli lookup
-    // finds nothing) → disease + diagnosed date → submit → the case lists.
+    // The real journey is the create form: new patient inline (the kodMelli
+    // lookup finds nothing) → disease + diagnosed date → submit → the case
+    // lists. Synthetic demo cases are seeded in non-production (#2422), so
+    // the list assertion targets the new patient's row, not the first row.
     await page.goto('/disease/create');
     await page.waitForLoadState('networkidle');
 
@@ -187,10 +203,19 @@ test.describe('smoke — main journeys (actions, not just loads)', () => {
       timeout: 10000,
     });
 
-    // The new case now lists on /disease.
+    // The new case sorts behind the older seeded demo cases (#2422), so
+    // narrow the list by the new patient's national code instead of
+    // assuming the row is on the first page.
     await page.goto('/disease');
     await page.waitForLoadState('networkidle');
-    await expect(page.locator('table tbody tr').first()).toContainText('اسمک');
+
+    const search = waitForLivewire(page);
+    await page.locator('input[wire\\:model\\.live\\.debounce\\.500ms="search"]').fill(code);
+    await search;
+
+    const row = page.locator('table tbody tr', { hasText: code });
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText('اسمک تست');
   });
 
   test('ticket create lands with a success toast', async ({ page }) => {

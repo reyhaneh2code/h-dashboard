@@ -7,6 +7,8 @@ use App\Models\Unit;
 use App\Models\UnitType;
 use App\Models\UnitTypeRelationship;
 use App\Services\CacheInvalidationServiceInterface;
+use App\Services\UnitReparentService;
+use App\Support\BooleanTokenParser;
 use App\Support\ExcelCell;
 use App\Support\RegionScope;
 use App\Support\RootUnitPrivilege;
@@ -130,6 +132,8 @@ class UnitsImport extends AbstractImportPipeline implements ToCollection, WithCu
      */
     private ?RegionScope $regionScope = null;
 
+    private ?BooleanTokenParser $booleanParser = null;
+
     /** @var list<string> headers the importer does not know (rejects every row) */
     private array $unknownHeaders = [];
 
@@ -232,6 +236,17 @@ class UnitsImport extends AbstractImportPipeline implements ToCollection, WithCu
 
         if ($rows->isEmpty()) {
             return;
+        }
+
+        // #2273 / #2316: the confirmed pass writes `parent_id` for every row,
+        // so it must hold the same hierarchy lock as UnitReparentService.
+        // Taken here — inside the sheet transaction and BEFORE
+        // `loadExistingRecords()` — so the path→id/parent snapshot the
+        // importer derives its writes from cannot straddle a concurrent
+        // reparent (or another import). A preview has no actions and writes
+        // nothing, so it never blocks reparents.
+        if ($this->selectedActions !== []) {
+            UnitReparentService::lockHierarchy();
         }
 
         /** @var Collection<int, mixed> $headingRow */
@@ -515,6 +530,8 @@ class UnitsImport extends AbstractImportPipeline implements ToCollection, WithCu
         $write = $evaluated['write'];
 
         if ($existing instanceof Unit) {
+            $this->captureOptimisticSnapshot($rowNumber, $existing);
+
             $changes = $this->detectChanges($existing, $write);
 
             if ($changes !== []) {
@@ -1257,25 +1274,32 @@ class UnitsImport extends AbstractImportPipeline implements ToCollection, WithCu
     }
 
     /**
+     * #2175: the shared tri-state parser, with the units importer's own token
+     * table. `-` has always meant "not stated" here (unlike hardware `mark`,
+     * where the exporter writes `-` as an explicit false), so the sentinel
+     * policy stays per column/import.
+     */
+    private function booleanParser(): BooleanTokenParser
+    {
+        return $this->booleanParser ??= new BooleanTokenParser(
+            trueTokens: ['1', 'true', 'yes', 'بله', 'فعال', 'دارد'],
+            falseTokens: ['0', 'false', 'no', 'خیر', 'غیرفعال', 'ندارد'],
+            notStatedTokens: ['', '-'],
+        );
+    }
+
+    /**
      * @return array{0: bool|null, 1: string|null}
      */
     private function resolveBoolean(?string $value): array
     {
-        if ($value === null || $value === '' || $value === '-') {
-            return [null, null];
+        $parsed = $this->booleanParser()->parse($value);
+
+        if ($parsed['unknown'] !== null) {
+            return [null, "مقدار «{$parsed['unknown']}» برای ستون بولی معتبر نیست"];
         }
 
-        $normalized = mb_strtolower(self::normalizeForSearch(trim($value)));
-
-        if (in_array($normalized, ['1', 'true', 'yes', 'بله', 'فعال', 'دارد'], true)) {
-            return [true, null];
-        }
-
-        if (in_array($normalized, ['0', 'false', 'no', 'خیر', 'غیرفعال', 'ندارد'], true)) {
-            return [false, null];
-        }
-
-        return [null, "مقدار «{$value}» برای ستون بولی معتبر نیست"];
+        return [$parsed['value'], null];
     }
 
     /**
@@ -1376,9 +1400,98 @@ class UnitsImport extends AbstractImportPipeline implements ToCollection, WithCu
             return null;
         }
 
-        $record = $this->scopeUnits[$this->unitIdByPath[$this->pathKey($segments)] ?? 0] ?? null;
+        $unitId = $this->unitIdByPath[$this->pathKey($segments)] ?? null;
+
+        if ($unitId === null) {
+            return null;
+        }
+
+        // #2311: resolve the current path owner even when it is not in the
+        // preview's frozen accessible-id set. A unit inserted after the
+        // preview can carry a new id that is absent from `$scopeUnits`; the
+        // optimistic-lock check still has to see it and reject the whole
+        // sheet instead of letting the confirm treat the path as a create.
+        $record = $this->scopeUnits[$unitId] ?? Unit::query()->find($unitId);
 
         return $record instanceof Unit ? ['record' => $record, 'key' => 'full_path'] : null;
+    }
+
+    protected function snapshotModelClass(): string
+    {
+        return Unit::class;
+    }
+
+    /**
+     * #2331: lock the existing unit rows the flush will touch BEFORE the
+     * `units` table lock.
+     *
+     * `UnitDeletionService::delete()` locks the unit row and then DELETEs
+     * (which needs `ROW EXCLUSIVE`, conflicting with our `SHARE ROW
+     * EXCLUSIVE`). Taking the same row locks first — every matched unit from
+     * the preview plus every existing parent the sheet writes under, sorted
+     * by id — means a concurrent delete waits on the row lock instead of
+     * holding one while waiting for the table lock. The hierarchy advisory
+     * lock (collection()) is already first, matching UnitReparentService.
+     *
+     * @param  array<int, array{data: array<string, mixed>, invalid: array<string, string>}>  $candidates
+     */
+    protected function lockFlushRowsBeforeMatchingTables(array $candidates): void
+    {
+        $snapshot = $this->optimisticSnapshots;
+        $snapshotRows = is_array($snapshot['rows'] ?? null) ? $snapshot['rows'] : [];
+        $ids = [];
+
+        foreach ($candidates as $rowNumber => $mapped) {
+            $previewId = $snapshotRows[$rowNumber] ?? $snapshotRows[(string) $rowNumber] ?? null;
+
+            if ($previewId !== null) {
+                $ids[(int) $previewId] = true;
+            }
+
+            $fullPath = $mapped['data']['full_path'] ?? null;
+            if (! is_string($fullPath) || trim($fullPath) === '') {
+                continue;
+            }
+
+            $segments = $this->splitPath($fullPath);
+            if ($segments === null || count($segments) <= 1) {
+                continue;
+            }
+
+            $parentKey = $this->pathKey(array_slice($segments, 0, -1));
+            $parentId = $this->unitIdByPath[$parentKey] ?? null;
+
+            if ($parentId !== null) {
+                $ids[(int) $parentId] = true;
+            }
+        }
+
+        if ($ids === []) {
+            return;
+        }
+
+        $ids = array_map('intval', array_keys($ids));
+        sort($ids);
+
+        Unit::query()
+            ->whereIn('id', $ids)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get(['id']);
+    }
+
+    /**
+     * #2311: a unit's identity is its derived `full_path`, which is not a
+     * column and therefore cannot carry a unique index. A concurrent INSERT (or
+     * a rename that creates the path) would otherwise land between the fresh
+     * lookup and the flush, so the confirm locks the table first — see
+     * AbstractImportPipeline::lockMatchingTables().
+     *
+     * @return list<string>
+     */
+    protected function matchLockTables(): array
+    {
+        return ['units'];
     }
 
     /**

@@ -1,12 +1,15 @@
 <?php
 
+use App\Http\Controllers\ReadinessController;
 use App\Http\Middleware\NoStoreApiResponses;
 use App\Http\Middleware\NoStoreAuthenticatedResponses;
 use App\Http\Middleware\RequestId;
+use App\Http\Middleware\SafeSubstituteBindings;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\ValidateSessionEpoch;
 use App\Http\Middleware\ValidateUnitContext;
 use App\Jobs\SyncZabbixJob;
+use App\Support\ApiError;
 use App\Support\CacheHeaders;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -14,7 +17,9 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Middleware\SubstituteBindings;
 use Illuminate\Session\Middleware\AuthenticateSession;
+use Illuminate\Support\Facades\Route;
 use Laravel\Sanctum\Http\Middleware\CheckAbilities;
 use Laravel\Sanctum\Http\Middleware\CheckForAnyAbility;
 use Sentry\Laravel\Integration;
@@ -30,6 +35,12 @@ return Application::configure(basePath: dirname(__DIR__))
         api: __DIR__.'/../routes/api.php',
         commands: __DIR__.'/../routes/console.php',
         health: '/up',
+        then: function () {
+            // Issue #2276: readiness is deliberately outside the `web`
+            // middleware group — a probe must not depend on session/cookie
+            // storage to report that Redis is down.
+            Route::get('/ready', ReadinessController::class)->name('health.ready');
+        },
     )
     ->withSchedule(function (Schedule $schedule) {
         // Issue #864: the schedule used to live in App\Console\Kernel, which
@@ -88,6 +99,14 @@ return Application::configure(basePath: dirname(__DIR__))
         // the default 1440-minute token lifetime).
         $schedule->command('sanctum:prune-expired')->dailyAt('05:30')->withoutOverlapping(60);
 
+        // #2348: failed_jobs stores the full serialized payload plus exception
+        // text (which may contain personal data), so it cannot grow forever.
+        // Keep a 7-day (168h) window for inspection and prune daily at 05:45,
+        // between the 05:30 Sanctum prune and 06:00 report generation.
+        $schedule->command('queue:prune-failed', ['--hours' => 168])
+            ->dailyAt('05:45')
+            ->withoutOverlapping(60);
+
         // Report generation — daily at 06:00 Tehran time
         // Issue #1021: withoutOverlapping() so a slow run cannot stack on the
         // next one, matching the Zabbix entry below. This stays a command rather
@@ -97,12 +116,19 @@ return Application::configure(basePath: dirname(__DIR__))
         // just the default worker would never run it.
         $schedule->command('reports:generate-daily')
             ->dailyAt('06:00')
-            ->withoutOverlapping();
+            ->withoutOverlapping(120);
 
         // Zabbix sync — every 5 minutes (dispatched as queued job)
         $schedule->job(new SyncZabbixJob)
             ->everyFiveMinutes()
-            ->withoutOverlapping();
+            ->withoutOverlapping(10);
+
+        // Issue #2333: evaluate config/monitoring.php thresholds and write the
+        // scheduler heartbeat row. Every five minutes keeps the stale-heartbeat
+        // alert (default 15 minutes) able to fire after two missed runs.
+        $schedule->command('ops:check')
+            ->everyFiveMinutes()
+            ->withoutOverlapping(5);
     })
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->statefulApi();
@@ -150,6 +176,13 @@ return Application::configure(basePath: dirname(__DIR__))
             // #2046: every API payload is PII-bearing, so no client or shared
             // workstation may keep a copy past the scope that allowed it.
             NoStoreApiResponses::class,
+        ], replace: [
+            // #2187: an invalid bigint/uuid path segment reaches implicit
+            // binding as a raw string, PostgreSQL rejects it with SQLSTATE
+            // 22P02/22003, and the raw QueryException used to 500. The
+            // replacement maps only that binding-origin pair to a 404; every
+            // other database error still surfaces as a 500.
+            SubstituteBindings::class => SafeSubstituteBindings::class,
         ]);
 
         // Trust proxies for HTTPS detection behind Cloudflare/load balancer.
@@ -222,7 +255,14 @@ return Application::configure(basePath: dirname(__DIR__))
 
         // Custom handling for NotFoundHttpException to return clean 404 responses
         $exceptions->render(function (NotFoundHttpException $e, $request) {
-            if ($request->is('api/*') || $request->expectsJson()) {
+            if ($request->is('api/*')) {
+                // #2287: every API 404 carries the same body so an out-of-scope
+                // read cannot be told apart from a missing record — never leak
+                // the exception message or class here, not even in debug.
+                return ApiError::notFound();
+            }
+
+            if ($request->expectsJson()) {
                 // In debug mode, return the full exception details
                 if (config('app.debug')) {
                     return response()->json([
@@ -240,7 +280,12 @@ return Application::configure(basePath: dirname(__DIR__))
 
         // Custom handling for ModelNotFoundException (route model binding 404s)
         $exceptions->render(function (ModelNotFoundException $e, $request) {
-            if ($request->is('api/*') || $request->expectsJson()) {
+            if ($request->is('api/*')) {
+                // #2287: same generic body as NotFoundHttpException above.
+                return ApiError::notFound();
+            }
+
+            if ($request->expectsJson()) {
                 // In debug mode, return the full exception details
                 if (config('app.debug')) {
                     return response()->json([

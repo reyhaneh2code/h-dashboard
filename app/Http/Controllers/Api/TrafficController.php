@@ -14,6 +14,9 @@ use Throwable;
 
 class TrafficController extends Controller
 {
+    /**
+     * @response array{out: list<array{x: int, y: float}>, in: list<array{x: int, y: float}>}
+     */
     public function index(Request $request, ZabbixClient $zabbix)
     {
         // #1019: both item ids feed the cache key, so an arbitrary string can
@@ -89,7 +92,7 @@ class TrafficController extends Controller
         } catch (Throwable $e) {
             Log::error('Zabbix Traffic API error', ['exception' => $e]);
 
-            return response()->json(['error' => 'Service temporarily unavailable'], 503);
+            return response()->json(['message' => 'Service temporarily unavailable'], 503);
         }
     }
 }

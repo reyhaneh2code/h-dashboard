@@ -10,6 +10,7 @@ use App\Models\Ticket;
 use App\Models\Todo;
 use App\Models\Unit;
 use App\Models\User;
+use App\Rules\TicketTargetUnit;
 use App\Services\CacheInvalidationServiceInterface;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Database\DatabaseManager;
@@ -641,6 +642,7 @@ class TicketsInboxLivewireTest extends TestCase
 
         $this->fakeLockedTicketRow((object) [
             'id' => $ticket->id,
+            'unit_id' => $ticket->unit_id,
             'status' => 'accepted',
             'current_assignee_id' => $user->id,
         ]);
@@ -687,6 +689,7 @@ class TicketsInboxLivewireTest extends TestCase
         $this->actingAs($expert);
         $this->fakeLockedTicketRow((object) [
             'id' => $ticket->id,
+            'unit_id' => $ticket->unit_id,
             'status' => 'forwarded',                 // unchanged
             'current_assignee_id' => $teammate->id,  // moved under us
         ]);
@@ -1257,6 +1260,47 @@ class TicketsInboxLivewireTest extends TestCase
         $this->assertSame('created', $ticket->status);
     }
 
+    /**
+     * #2344 F9: the bulk candidate query locks multiple ticket rows with
+     * FOR UPDATE and had no ORDER BY, unlike every other multi-row lock in the
+     * codebase. Two overlapping bulks could acquire the same rows in opposite
+     * planner order and deadlock.
+     */
+    public function test_bulk_action_locks_ticket_candidates_in_id_order(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $ticket = $this->createTicket([
+            'status' => 'accepted',
+            'current_assignee_id' => $user->id,
+        ]);
+
+        /** @var list<string> $queries */
+        $queries = [];
+        DB::listen(function ($query) use (&$queries): void {
+            $queries[] = strtolower($query->sql);
+        });
+
+        Livewire::test('tickets.inbox')
+            ->set('selectedTickets', [$ticket->id])
+            ->set('bulkAction', 'complete')
+            ->call('executeBulkAction');
+
+        $lock = collect($queries)->first(
+            fn (string $sql): bool => str_starts_with(ltrim($sql), 'select')
+                && str_contains($sql, 'from "tickets"')
+                && str_contains($sql, 'for update')
+        );
+
+        $this->assertNotNull($lock, 'the bulk action must lock ticket candidates FOR UPDATE');
+        $this->assertStringContainsString(
+            'order by "id"',
+            $lock,
+            'the bulk ticket lock must order rows by id to avoid planner-order deadlocks: '.$lock
+        );
+    }
+
     public function test_bulk_complete_without_permission_is_forbidden(): void
     {
         ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets']);
@@ -1405,6 +1449,136 @@ class TicketsInboxLivewireTest extends TestCase
 
         $ticket->refresh();
         $this->assertSame($originalUnitId, $ticket->unit_id);
+    }
+
+    /**
+     * #2307 (audit #2266 F-12): the adapter validates the destination before
+     * the transition transaction. Flip the unit off on the ticket lock the
+     * service takes first — the exact window between validation and the
+     * destination lock — and the forward must be refused with the shared
+     * destination message instead of moving the ticket.
+     */
+    private function flipTargetOnNextTicketLock(Unit $target, bool &$flipped): void
+    {
+        DB::listen(function ($query) use ($target, &$flipped): void {
+            if ($flipped) {
+                return;
+            }
+
+            $sql = strtolower($query->sql);
+
+            if (! str_contains($sql, 'for update')) {
+                return;
+            }
+
+            if (! str_contains($sql, 'from "tickets"') && ! str_contains($sql, 'from tickets')) {
+                return;
+            }
+
+            $flipped = true;
+            DB::table('units')->where('id', $target->id)->update(['can_receive_tickets' => false]);
+        });
+    }
+
+    public function test_forward_refuses_a_destination_toggled_off_before_the_lock(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $target = $this->createTargetUnit('واحد مقصد مسابقه');
+        $ticket = $this->createTicket(['status' => 'created']);
+        $originalUnitId = $ticket->unit_id;
+
+        $flipped = false;
+        $this->flipTargetOnNextTicketLock($target, $flipped);
+
+        Livewire::test('tickets.inbox')
+            ->call('showTicket', $ticket->id)
+            ->set('targetUnitId', $target->id)
+            ->set('forwardNote', 'یادداشت')
+            ->call('forward')
+            ->assertDispatched('swal', fn ($name, $params) => ($params[0]['title'] ?? '') === TicketTargetUnit::INELIGIBLE_REFUSAL);
+
+        $this->assertTrue($flipped);
+
+        $ticket->refresh();
+        $this->assertSame($originalUnitId, $ticket->unit_id);
+        $this->assertSame('created', $ticket->status);
+        $this->assertDatabaseMissing('task_activities', [
+            'ticket_id' => $ticket->id,
+            'action' => 'forwarded',
+        ]);
+        $this->assertSame(0, DB::table('notifications')->where('type', 'ticket_forwarded')->count());
+    }
+
+    public function test_submit_action_forward_refuses_a_destination_toggled_off_before_the_lock(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $target = $this->createTargetUnit('واحد مقصد مسابقه دو');
+        $ticket = $this->createTicket(['status' => 'accepted']);
+        $originalUnitId = $ticket->unit_id;
+
+        $flipped = false;
+        $this->flipTargetOnNextTicketLock($target, $flipped);
+
+        $component = Livewire::test('tickets.inbox')
+            ->call('openCompletionModal', $ticket->id)
+            ->set('targetUnitId', $target->id)
+            ->set('completionNote', 'ارسال به مقصد')
+            ->call('submitAction')
+            ->assertHasErrors(['completionNote']);
+
+        $this->assertTrue($flipped);
+        $this->assertSame(
+            TicketTargetUnit::INELIGIBLE_REFUSAL,
+            $component->errors()->first('completionNote'),
+        );
+
+        $ticket->refresh();
+        $this->assertSame($originalUnitId, $ticket->unit_id);
+        $this->assertSame('accepted', $ticket->status);
+        $this->assertDatabaseMissing('task_activities', [
+            'ticket_id' => $ticket->id,
+            'action' => 'forwarded',
+        ]);
+    }
+
+    public function test_bulk_forward_refuses_a_destination_toggled_off_before_the_lock(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $target = $this->createTargetUnit('واحد مقصد مسابقه سه');
+        $recipient = $this->createUserOnUnit($target);
+        $ticket = $this->createTicket(['status' => 'created', 'current_assignee_id' => $user->id]);
+        $originalUnitId = $ticket->unit_id;
+
+        $flipped = false;
+        $this->flipTargetOnNextTicketLock($target, $flipped);
+
+        Livewire::test('tickets.inbox')
+            ->set('selectedTickets', [$ticket->id])
+            ->set('bulkAction', 'forward')
+            ->set('bulkTargetUnitId', $target->id)
+            ->call('executeBulkAction')
+            ->assertDispatched('swal', fn ($name, $params) => ($params[0]['title'] ?? '') === TicketTargetUnit::INELIGIBLE_REFUSAL);
+
+        $this->assertTrue($flipped);
+
+        $ticket->refresh();
+        $this->assertSame($originalUnitId, $ticket->unit_id);
+        $this->assertSame('created', $ticket->status);
+        $this->assertSame($user->id, $ticket->current_assignee_id);
+        $this->assertDatabaseMissing('task_activities', [
+            'ticket_id' => $ticket->id,
+            'action' => 'forwarded',
+        ]);
+        $this->assertSame(0, DB::table('notifications')
+            ->where('user_id', $recipient->id)
+            ->where('type', 'ticket_forwarded')
+            ->count());
     }
 
     public function test_forward_records_target_unit_in_activity(): void
@@ -2798,6 +2972,7 @@ class TicketsInboxLivewireTest extends TestCase
 
         $this->fakeLockedTicketRow((object) [
             'id' => $ticket->id,
+            'unit_id' => $ticket->unit_id,
             'status' => 'forwarded',
             'current_assignee_id' => $user->id,
             'archived_at' => null,
@@ -2935,6 +3110,7 @@ class TicketsInboxLivewireTest extends TestCase
 
         $this->fakeLockedTicketRow((object) [
             'id' => $ticket->id,
+            'unit_id' => $ticket->unit_id,
             'status' => 'accepted',
             'current_assignee_id' => $user->id,
             'archived_at' => null,
@@ -3318,6 +3494,42 @@ class TicketsInboxLivewireTest extends TestCase
         $attachment = Attachment::where('ticket_id', $ticket->id)->firstOrFail();
         Storage::disk('local')->assertExists($attachment->file_path);
         $this->assertSame([], Storage::disk('public')->allFiles('attachments'));
+    }
+
+    /**
+     * #2200: the web completion path is the third write point. A long Persian
+     * name must still complete the ticket and be stored capped, not fail the
+     * whole transition on the varchar(255) INSERT.
+     */
+    public function test_file_uploads_cap_a_long_file_name(): void
+    {
+        Storage::fake('local');
+        Storage::fake('public');
+
+        ['user' => $user] = $this->createUserWithUnit(['view_assigned_tickets', 'manage_unit_tickets']);
+        $this->actingAs($user);
+
+        $ticket = $this->createTicket(['status' => 'accepted', 'current_assignee_id' => $user->id]);
+
+        $file = UploadedFile::fake()->create(str_repeat('ن', 300).'.pdf', 100, 'application/pdf');
+
+        Livewire::test('tickets.inbox')
+            ->call('openCompletionModal', $ticket->id)
+            ->set('completionNote', 'گزارش تستی با نام بلند')
+            ->set('completionFiles', [$file])
+            ->call('submitAction')
+            ->assertHasNoErrors()
+            ->assertDispatched('swal');
+
+        $ticket->refresh();
+        $this->assertSame('completed', $ticket->status);
+
+        $attachment = Attachment::where('ticket_id', $ticket->id)->firstOrFail();
+        $expected = str_repeat('ن', 251).'.pdf';
+
+        $this->assertSame($expected, $attachment->file_name);
+        $this->assertLessThanOrEqual(Attachment::FILE_NAME_MAX_LENGTH, mb_strlen($attachment->file_name));
+        Storage::disk('local')->assertExists($attachment->file_path);
     }
 
     // =====================================================================
@@ -3780,6 +3992,7 @@ class TicketsInboxLivewireTest extends TestCase
 
         $this->fakeLockedTicketRow((object) [
             'id' => $ticket->id,
+            'unit_id' => $ticket->unit_id,
             'status' => 'completed',
             'current_assignee_id' => null,
             'archived_at' => null,
@@ -3839,6 +4052,7 @@ class TicketsInboxLivewireTest extends TestCase
 
         $this->fakeLockedTicketRow((object) [
             'id' => $ticket->id,
+            'unit_id' => $ticket->unit_id,
             'status' => 'rejected',
             'current_assignee_id' => null,
             'archived_at' => null,

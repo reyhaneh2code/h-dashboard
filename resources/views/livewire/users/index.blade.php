@@ -17,11 +17,21 @@ use Spatie\Permission\Models\Role;
 
 return new class extends Component
 {
-    use ClampsPageSize;
     // FQCN keeps the anonymous class on the line the PHPStan baseline pins.
     use \App\Traits\ConfirmsPassword;
+    use ClampsPageSize;
     use Toast;
     use WithPagination;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): `mount()` alone is not enough —
+     * it does not run on `/livewire/update`. `boot()` re-authorizes on mount
+     * AND hydrate, before every public method and render.
+     */
+    public function boot(): void
+    {
+        $this->authorize('manage_users');
+    }
 
     public array $expanded = [];
 
@@ -76,7 +86,18 @@ return new class extends Component
     {
         $this->reset(['search', 'filterStatus']);
         $this->filterStatus = 'active';
+        $this->resetPage();
         $this->success('فیلترها پاک شدند.', position: 'toast-bottom');
+    }
+
+    /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updated(string $property): void
+    {
+        if (in_array($property, ['search', 'filterStatus'], true)) {
+            $this->resetPage();
+        }
     }
 
     /**
@@ -283,9 +304,44 @@ return new class extends Component
         // today's UI (an admin cannot delete themselves, :251, and only an
         // admin may deactivate an admin, :259) — it keeps the invariant at the
         // write boundary if either check is ever relaxed.
+        //
+        // Issue #2252: lock the target AND every live admin in one
+        // `users.id`-ordered set before the guard or any write. The old
+        // other-admins lock here ran before the target write while
+        // `updateUser()` locked the target before the admins, so a concurrent
+        // edit/deactivation could deadlock (40P01). The guard counts the
+        // locked snapshot, and the writes below go through the locked row.
         \Illuminate\Support\Facades\DB::transaction(function () use ($user): void {
-            RoleGuard::assertAdminUserSurvives($user);
-            $user->delete();
+            $locked = RoleGuard::lockAdminSurvivorSet($user);
+            $lockedUser = $locked->first(
+                static fn (User $lockedRow): bool => $lockedRow->is($user)
+            ) ?? $user;
+
+            RoleGuard::assertAdminUserSurvives($lockedUser, null, $locked);
+
+            // Issue #2213: deactivation must also end the account's web
+            // session. The epoch bump kills the current session on its next
+            // request and the cleared remember token stops the recaller
+            // cookie from minting a fresh one — both are needed, and both are
+            // written BEFORE the soft delete: `runSoftDelete()` stamps
+            // `deleted_at` on this instance, so a later save() would be
+            // scoped out and silently match zero rows.
+            $lockedUser->forceFill([
+                'session_epoch' => (int) $lockedUser->session_epoch + 1,
+                'remember_token' => null,
+            ])->save();
+
+            $lockedUser->delete();
+
+            // Issue #2210: deactivation is the strongest account action an
+            // admin can take, so it must kill every API session — exactly like
+            // an admin password reset (#1030). Without this, `restore()`
+            // silently re-arms every token minted before deactivation. It is
+            // inside the same transaction as the soft delete, so a rolled-back
+            // deactivation (#1663) never strands a half-revoked account.
+            // #2252: the token DELETE runs after the `users` row lock above,
+            // so refresh's `users → tokens` order serialises against it.
+            $lockedUser->tokens()->delete();
         });
         $this->warning("$user->name غیرفعال شد", 'غیرفعال شد!', position: 'toast-bottom');
     }
@@ -308,7 +364,17 @@ return new class extends Component
             abort(403, 'تنها مدیران می‌توانند کاربران مدیر را فعال کنند.');
         }
 
-        $user->restore();
+        // Issue #2252: restore is the last line of defence for a token minted
+        // by a path that raced deactivation. Lock the target row first
+        // (`users → tokens`), drop any surviving token, then restore — a
+        // re-activated account never inherits an API session, even one that
+        // slipped past `delete()`'s token cleanup.
+        \Illuminate\Support\Facades\DB::transaction(function () use ($userId): void {
+            $lockedUser = User::withTrashed()->lockForUpdate()->findOrFail($userId);
+            $lockedUser->tokens()->delete();
+            $lockedUser->restore();
+        });
+
         $this->success("$user->name فعال شد", 'کاربر برگشت!', position: 'toast-bottom');
     }
 
@@ -425,6 +491,24 @@ return new class extends Component
             // no roles behind. `bcrypt` stays outside so hashing (~100ms) does
             // not extend the transaction.
             $user = \Illuminate\Support\Facades\DB::transaction(function () use ($passwordHash): User {
+                // #2327: serialize the assignment with role/permission
+                // mutations before writing any pivot, so a concurrent
+                // role/permission delete waits for this holder set (or this
+                // assignment sees the deletion and fails cleanly below).
+                \App\Support\AuthorizationMutationLock::acquire();
+                $this->assertAssignedAuthorizationStillExists();
+
+                // #2412: the pre-transaction ceiling/scope checks are fast UX
+                // only. Re-take the decision inside the lock with freshly read
+                // rows, or a concurrent admin edit could make the submitted
+                // set amplify the actor's current privileges.
+                $actor = User::query()->findOrFail($this->actorId());
+                $this->assertUnitIdsInScope($this->unit_ids);
+
+                if (! empty($this->role_ids) || ! empty($this->user_permissions)) {
+                    RoleGuard::assertCanAssign($actor, null, $this->role_ids, $this->user_permissions);
+                }
+
                 $user = User::create([
                     'n_code' => $this->n_code,
                     'password' => $passwordHash,
@@ -526,20 +610,55 @@ return new class extends Component
             // the password change must not leave a new password with live
             // tokens. `$passwordChanged` stays outside for the success message.
             $user = \Illuminate\Support\Facades\DB::transaction(function () use ($passwordChanged, $passwordHash): User {
-                // #2052: lock the user row FIRST, before `units()->sync()`
-                // touches the pivot. `setPrimaryUnit()` takes the same lock, so
-                // two concurrent edits serialize here instead of deadlocking
-                // mid-transaction (owner decision on #2052).
-                $user = User::withTrashed()->lockForUpdate()->findOrFail($this->editing_user_id);
+                // #2327: serialize role/permission assignment with the
+                // revocation paths BEFORE any users-row lock. Both sides take
+                // this shared advisory lock first, so the global order stays
+                // `authorization lock → users → pivot → tokens` and cannot
+                // deadlock with `roles/index` / `permissions/index`.
+                \App\Support\AuthorizationMutationLock::acquire();
+                $this->assertAssignedAuthorizationStillExists();
 
-                if ($user->hasRole('admin') && ! $this->actor()->hasRole('admin')) {
+                // #2052/#2252: lock the target AND every live admin in one
+                // `users.id`-ordered set before `units()->sync()` touches the
+                // pivot and before the survival guard. The old target-first
+                // lock here plus the guard's other-admins lock could deadlock
+                // against `delete()`, which took the admins first; both paths
+                // now share `lockAdminSurvivorSet()`.
+                $user = User::withTrashed()->findOrFail($this->editing_user_id);
+                $actor = User::query()->findOrFail($this->actorId());
+
+                // #2412: re-take scope and ceiling inside the lock using fresh
+                // actor/target rows. The delta stays relative to the fresh
+                // target so an unchanged edit above the ceiling still saves.
+                $this->assertUserInScope($user);
+                $this->assertUnitIdsInScope($user->units()->pluck('units.id')->all());
+                $this->assertUnitIdsInScope($this->unit_ids);
+
+                if (! empty($this->role_ids) || ! empty($this->user_permissions)) {
+                    RoleGuard::assertCanAssign($actor, $user, $this->role_ids, $this->user_permissions);
+                }
+
+                $lockedUsers = RoleGuard::lockAdminSurvivorSet($user);
+                $user = $lockedUsers->first(
+                    static fn (User $lockedRow): bool => $lockedRow->is($user)
+                ) ?? $user;
+
+                if ($user->hasRole('admin') && ! $actor->hasRole('admin')) {
                     abort(403, 'تنها مدیران می‌توانند کاربران مدیر را ویرایش کنند.');
                 }
 
                 // Issue #1663: the sync below must not leave zero active
                 // admins. Before any write, inside the same transaction, so a
                 // 403 rolls back everything.
-                RoleGuard::assertAdminUserSurvives($user, $this->role_ids);
+                RoleGuard::assertAdminUserSurvives($user, $this->role_ids, $lockedUsers);
+
+                // Issue #2263: re-binding the account to another person is a
+                // change of identity, not a profile edit. Compare against the
+                // LOCKED row (not `$target`, read before the transaction) so a
+                // concurrent write cannot hide the change — same lesson as
+                // #2238/#2252.
+                $nCodeBefore = (string) $user->n_code;
+                $identityChanged = $nCodeBefore !== (string) $this->n_code;
 
                 $data = ['n_code' => $this->n_code];
 
@@ -585,11 +704,27 @@ return new class extends Component
                 // `ValidateSessionEpoch`; the remember token must go too, or
                 // the recaller cookie would mint a fresh session immediately.
                 // Adding a unit deliberately does not log the user out.
-                if (array_diff($unitsBefore, array_map('intval', $this->unit_ids)) !== []) {
+                //
+                // #2263: re-binding the account to another person is the same
+                // kind of identity event, so it shares the bump. Both triggers
+                // are folded into ONE condition, so an edit that also removes a
+                // membership still bumps the epoch exactly once.
+                $membershipRemoved = array_diff($unitsBefore, array_map('intval', $this->unit_ids)) !== [];
+
+                if ($membershipRemoved || $identityChanged) {
                     $user->forceFill([
                         'session_epoch' => (int) $user->session_epoch + 1,
                         'remember_token' => null,
                     ])->save();
+                }
+
+                // #2263: the previous holder's Sanctum tokens were minted under
+                // the old identity, and the new holder must authenticate as the
+                // new person. This mirrors the password-reset (#1030) and
+                // ability (#1823) revocations. It runs after the pivot sync so
+                // every holder-locking path keeps `users → pivot → tokens`.
+                if ($identityChanged) {
+                    $user->tokens()->delete();
                 }
 
                 // Issue #1823: `hasRole('admin')` above already cached `roles`
@@ -643,6 +778,32 @@ return new class extends Component
     }
 
     /**
+     * #2327: the submitted role/permission set was validated before the
+     * transaction; a concurrent revocation could have deleted one of them
+     * while this assignment waited on `AuthorizationMutationLock`. Re-check
+     * under the lock so the assignment fails as a validation error instead of
+     * tripping a raw foreign-key exception mid-write.
+     */
+    private function assertAssignedAuthorizationStillExists(): void
+    {
+        $roleIds = array_values(array_unique(array_map('intval', (array) $this->role_ids)));
+
+        if ($roleIds === [] || Role::query()->whereIn('id', $roleIds)->count() !== count($roleIds)) {
+            throw ValidationException::withMessages([
+                'role_ids' => 'نقش انتخاب‌شده دیگر وجود ندارد.',
+            ]);
+        }
+
+        $permissionNames = array_values(array_unique(array_map('strval', (array) $this->user_permissions)));
+
+        if ($permissionNames !== [] && Permission::query()->whereIn('name', $permissionNames)->count() !== count($permissionNames)) {
+            throw ValidationException::withMessages([
+                'user_permissions' => 'دسترسی انتخاب‌شده دیگر وجود ندارد.',
+            ]);
+        }
+    }
+
+    /**
      * #2047: the confirmation modal re-runs the save path it interrupted.
      */
     public function confirmUserSave(): void
@@ -670,6 +831,13 @@ return new class extends Component
 
         if (! $target instanceof User) {
             return $this->role_ids !== [] || ! empty($this->user_permissions);
+        }
+
+        // Issue #2263: re-binding the account to another person is at least as
+        // sensitive as a password reset — the credentials (password, tokens,
+        // sessions) must not silently carry over to the new identity.
+        if ((string) $target->n_code !== (string) $this->n_code) {
+            return true;
         }
 
         $currentRoleIds = $target->roles()->pluck('roles.id')
@@ -848,6 +1016,8 @@ return new class extends Component
                 <x-input
                     placeholder="جستجو..."
                     wire:model.live.debounce="search"
+                    name="search"
+                    autocomplete="off"
                     clearable
                     icon="o-magnifying-glass"
                     class="w-full"
@@ -1045,13 +1215,19 @@ return new class extends Component
             این تغییر رمز عبور یا سطح دسترسی را تغییر می‌دهد. برای ادامه، رمز عبور حساب خود را دوباره وارد کنید.
         </p>
 
-        <x-input
-            label="رمز عبور"
-            type="password"
-            wire:model="confirmPassword"
-            icon="o-key"
-            autocomplete="current-password"
-        />
+        {{-- #2407: a hidden `type=password` field makes password managers
+             treat the listing as a login form and autofill the saved national
+             ID into the search box. Render it only while the step-up modal is
+             actually open. --}}
+        @if($showPasswordConfirmModal)
+            <x-input
+                label="رمز عبور"
+                type="password"
+                wire:model="confirmPassword"
+                icon="o-key"
+                autocomplete="current-password"
+            />
+        @endif
 
         @error('confirmPassword') <span class="text-error text-sm">{{ $message }}</span> @enderror
 

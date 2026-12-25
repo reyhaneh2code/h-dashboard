@@ -112,7 +112,7 @@ class BackupImportValidator
                 }
 
                 $referenceValues[$index][$key] = $value;
-                $referenceFirstId[$index][$key] = $this->rowId($row);
+                $referenceFirstId[$index][$key] = $this->rowKey($table, $row);
             }
 
             foreach ($liveEdges as $index => $edge) {
@@ -177,16 +177,19 @@ class BackupImportValidator
      * Pass 2 per child table: the reference checks against those sets.
      *
      * @param  BackupSource|array<string, list<array<string, mixed>>>  $tables
+     * @param  array<string, int>|null  $expectedRowCounts  Manifest counts to verify while streaming (issue #2332).
      *
      * @throws BackupValidationException
      */
-    public function validateFullBackup(BackupSource|array $tables): void
+    public function validateFullBackup(BackupSource|array $tables, ?array $expectedRowCounts = null): void
     {
         $source = $tables instanceof BackupSource ? $tables : new ArrayBackupSource($tables);
 
         $problems = new ValidationProblems;
         $available = $source->tables();
         $availableSet = array_flip($available);
+        /** @var array<string, int> $actualRowCounts */
+        $actualRowCounts = [];
 
         /** @var array<string, array<string, true>> $parentColumns table => (column => true) */
         $parentColumns = [];
@@ -205,6 +208,7 @@ class BackupImportValidator
             $seen[$table] = [];
 
             foreach ($source->rows($table) as $row) {
+                $actualRowCounts[$table] = ($actualRowCounts[$table] ?? 0) + 1;
                 $this->columnProblems($table, $row, $problems);
                 $this->accumulateDuplicate($table, $row, $seen[$table], $problems);
 
@@ -253,12 +257,33 @@ class BackupImportValidator
                     $problems->add(new BackupProblem(
                         kind: BackupProblem::KIND_MISSING_REFERENCE,
                         table: $table,
-                        rowId: $this->rowId($row),
+                        rowId: $this->rowKey($table, $row),
                         column: $edge->childColumn,
                         value: $value,
                         relatedTable: $edge->parentTable,
                     ));
                 }
+            }
+        }
+
+        if ($expectedRowCounts !== null) {
+            foreach ($expectedRowCounts as $table => $expected) {
+                $table = (string) $table;
+                $actual = $actualRowCounts[$table] ?? 0;
+
+                if ($actual === $expected) {
+                    continue;
+                }
+
+                $problems->add(new BackupProblem(
+                    kind: BackupProblem::KIND_ROW_COUNT_MISMATCH,
+                    table: $table,
+                    rowId: null,
+                    column: 'rows',
+                    value: $actual,
+                    relatedTable: $table,
+                    expectedRows: $expected,
+                ));
             }
         }
 
@@ -281,7 +306,7 @@ class BackupImportValidator
             $problems->add(new BackupProblem(
                 kind: BackupProblem::KIND_UNKNOWN_COLUMN,
                 table: $table,
-                rowId: $this->rowId($row),
+                rowId: $this->rowKey($table, $row),
                 column: (string) $column,
                 value: null,
                 relatedTable: $table,
@@ -292,7 +317,7 @@ class BackupImportValidator
             $problems->add(new BackupProblem(
                 kind: BackupProblem::KIND_MISSING_COLUMN,
                 table: $table,
-                rowId: $this->rowId($row),
+                rowId: $this->rowKey($table, $row),
                 column: (string) $column,
                 value: null,
                 relatedTable: $table,
@@ -305,33 +330,50 @@ class BackupImportValidator
      * rows would win is undefined, so the file is refused instead of
      * silently losing one of them.
      *
+     * The key may be composite (the Spatie pivots): every key column is
+     * included in both the identity and the reported value.
+     *
      * @param  array<string, mixed>  $row
      * @param  array<string, true>  $seen
      */
     private function accumulateDuplicate(string $table, array $row, array &$seen, ValidationProblems $problems): void
     {
-        $id = $this->rowId($row);
+        $keys = $this->registry->primaryKey($table);
 
-        if ($id === null) {
+        if ($keys === []) {
             return;
         }
 
-        $key = (string) $id;
+        $values = [];
 
-        if (isset($seen[$key])) {
+        foreach ($keys as $key) {
+            $value = $row[$key] ?? null;
+
+            if ($value === null || (! is_int($value) && ! is_string($value) && ! is_float($value))) {
+                return;
+            }
+
+            $values[$key] = (string) $value;
+        }
+
+        $identity = implode("\x1f", $values);
+        $rowKey = $this->rowKey($table, $row);
+        $display = count($keys) === 1 ? ($row[$keys[0]] ?? null) : implode('|', $values);
+
+        if (isset($seen[$identity])) {
             $problems->add(new BackupProblem(
                 kind: BackupProblem::KIND_DUPLICATE_ROW,
                 table: $table,
-                rowId: $id,
-                column: 'id',
-                value: $id,
+                rowId: $rowKey,
+                column: implode(',', $keys),
+                value: $display,
                 relatedTable: $table,
             ));
 
             return;
         }
 
-        $seen[$key] = true;
+        $seen[$identity] = true;
     }
 
     /**
@@ -364,6 +406,13 @@ class BackupImportValidator
                 );
             }
 
+            $childKeys = $this->registry->primaryKey($edge->childTable);
+            $select = $childKeys;
+
+            if (! in_array($edge->childColumn, $select, true)) {
+                $select[] = $edge->childColumn;
+            }
+
             $blocking = DB::table($edge->childTable)
                 ->whereNotNull($edge->childColumn)
                 ->whereNotExists(function ($query) use ($temp, $edge): void {
@@ -374,15 +423,17 @@ class BackupImportValidator
                         );
                 })
                 ->limit(self::BLOCKING_ROW_LIMIT)
-                ->get(['id', $edge->childColumn]);
+                ->get($select);
 
             foreach ($blocking as $row) {
+                $values = (array) $row;
+
                 $problems->add(new BackupProblem(
                     kind: BackupProblem::KIND_ORPHAN_CHILD,
                     table: $edge->childTable,
-                    rowId: (int) $row->id,
+                    rowId: $this->rowKey($edge->childTable, $values),
                     column: $edge->childColumn,
-                    value: $row->{$edge->childColumn},
+                    value: $values[$edge->childColumn] ?? null,
                     relatedTable: $parentTable,
                 ));
             }
@@ -420,14 +471,40 @@ class BackupImportValidator
     }
 
     /**
-     * The id of a row, when it has one.
+     * A stable, scalar identifier for a row's primary key.
+     *
+     * Single-column keys keep their raw scalar id (so existing messages and
+     * problem rows are byte-identical); composite keys report their ordered
+     * values joined with `|`.
      *
      * @param  array<string, mixed>  $row
      */
-    private function rowId(array $row): int|string|null
+    private function rowKey(string $table, array $row): int|string|null
     {
-        $id = $row['id'] ?? null;
+        $keys = $this->registry->primaryKey($table);
 
-        return is_int($id) || is_string($id) ? $id : null;
+        if ($keys === []) {
+            return null;
+        }
+
+        if (count($keys) === 1) {
+            $value = $row[$keys[0]] ?? null;
+
+            return is_int($value) || is_string($value) ? $value : null;
+        }
+
+        $values = [];
+
+        foreach ($keys as $key) {
+            $value = $row[$key] ?? null;
+
+            if (! is_int($value) && ! is_string($value) && ! is_float($value)) {
+                return null;
+            }
+
+            $values[] = (string) $value;
+        }
+
+        return implode('|', $values);
     }
 }

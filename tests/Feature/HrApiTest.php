@@ -313,6 +313,48 @@ class HrApiTest extends TestCase
         $this->assertEquals(1, $response->json('meta.total'));
     }
 
+    /**
+     * #2293: the personnel list carries the T4 envelope (`data` + `links` +
+     * `meta`), and its links preserve the caller's filters and window.
+     */
+    public function test_personnel_list_includes_links_preserving_filters_and_window(): void
+    {
+        Person::factory()->count(2)->create([
+            'u_id' => $this->unit->id,
+            'status' => 'active',
+        ]);
+
+        $token = $this->createApiToken($this->user, ['hr:read']);
+        $base = '/api/hr/personnel?status=active&per_page=1';
+
+        $first = $this->apiGet($base.'&page=1', $token);
+        $first->assertStatus(200)
+            ->assertJsonStructure([
+                'data',
+                'links' => ['first', 'last', 'prev', 'next'],
+                'meta' => ['current_page', 'last_page', 'per_page', 'total'],
+            ]);
+
+        $this->assertCount(1, $first->json('data'));
+        $this->assertSame(1, $first->json('meta.current_page'));
+        $this->assertSame(3, $first->json('meta.last_page'));
+        $this->assertSame(1, $first->json('meta.per_page'));
+        $this->assertSame(3, $first->json('meta.total'));
+
+        $links = $first->json('links');
+        $this->assertNull($links['prev']);
+        $this->assertSame(1, (int) $this->queryValue($links['first'], 'page'));
+        $this->assertSame(2, (int) $this->queryValue($links['next'], 'page'));
+        $this->assertSame(3, (int) $this->queryValue($links['last'], 'page'));
+        $this->assertSame('1', $this->queryValue($links['next'], 'per_page'));
+        $this->assertSame('active', $this->queryValue($links['next'], 'status'));
+
+        $last = $this->apiGet($base.'&page=3', $token);
+        $last->assertStatus(200)->assertJsonPath('meta.current_page', 3);
+        $this->assertNull($last->json('links.next'));
+        $this->assertSame(2, (int) $this->queryValue($last->json('links.prev'), 'page'));
+    }
+
     // === Issue #1811: malformed list/filter params are 422, not 500 ===
 
     public function test_personnel_list_rejects_array_search(): void
@@ -372,7 +414,8 @@ class HrApiTest extends TestCase
         $other = Person::factory()->create(['u_id' => $otherUnit->id]);
 
         $response = $this->apiGet("/api/hr/personnel/{$other->n_code}", $token);
-        $response->assertStatus(403);
+        // API audit: out-of-scope reads answer 404, not 403.
+        $response->assertNotFound();
     }
 
     public function test_unauthenticated_gets_401(): void
@@ -609,6 +652,25 @@ class HrApiTest extends TestCase
         $this->assertCount(1, $response->json('data'));
     }
 
+    /**
+     * #2186: `{unitId}` was unconstrained, so `abc` died with a TypeError and
+     * `12.5` / `1e3` were silently coerced to 12 / 1000 and served the wrong
+     * unit. The route constraint now rejects all of them with a clean 404.
+     */
+    public function test_org_chart_subtree_rejects_invalid_unit_ids_with_404(): void
+    {
+        $token = $this->createApiToken($this->user, ['hr:read']);
+
+        $this->apiGet('/api/hr/org-chart/subtree/abc', $token)->assertNotFound();
+        $this->apiGet('/api/hr/org-chart/subtree/9999999999999999999', $token)->assertNotFound();
+        // API audit: an out-of-scope read now also answers 404 instead of 403,
+        // so a caller cannot distinguish "exists but forbidden" from "missing".
+        // The route constraint still answers the non-numeric cases itself.
+        $this->apiGet('/api/hr/org-chart/subtree/999999', $token)->assertNotFound();
+        $this->apiGet('/api/hr/org-chart/subtree/12.5', $token)->assertNotFound();
+        $this->apiGet('/api/hr/org-chart/subtree/1e3', $token)->assertNotFound();
+    }
+
     public function test_org_chart_subtree_scoped_to_org(): void
     {
         $otherUnit = Unit::create(['name' => 'Out of scope']);
@@ -616,7 +678,8 @@ class HrApiTest extends TestCase
         $token = $this->createApiToken($this->user, ['hr:read']);
         $response = $this->apiGet("/api/hr/org-chart/subtree/{$otherUnit->id}", $token);
 
-        $response->assertStatus(403);
+        // API audit: out-of-scope reads answer 404, not 403.
+        $response->assertNotFound();
     }
 
     // === Issue #1022: loadSubtree() builds children in a single pass ===
@@ -832,8 +895,9 @@ class HrApiTest extends TestCase
         $token = $this->createApiToken($outsider, ['hr:read']);
         $response = $this->apiGet("/api/hr/org-chart/subtree/{$this->unit->id}", $token);
 
-        $response->assertStatus(403)
-            ->assertJsonPath('message', 'Unit not accessible.');
+        // API audit: out-of-scope reads answer 404, not 403; #2287: generic body.
+        $response->assertStatus(404)
+            ->assertExactJson(['message' => 'Not Found']);
     }
 
     // === Issue #444: HR Analytics ===
@@ -1096,5 +1160,19 @@ class HrApiTest extends TestCase
         // to a single bucket.
         $response->assertStatus(200);
         $this->assertCount(12, $response->json('data'));
+    }
+
+    /**
+     * Read the value of one query-string key from a pagination URL.
+     */
+    private function queryValue(?string $url, string $key): ?string
+    {
+        if ($url === null) {
+            return null;
+        }
+
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+
+        return isset($query[$key]) ? (string) $query[$key] : null;
     }
 }

@@ -46,30 +46,43 @@ class DiseaseMapController extends Controller
      *
      * Cached under `disease_maps` for 60 minutes; every disease-domain model
      * write bumps the namespace (Task 6), so a stale range is unreachable
-     * rather than served.
+     * rather than served. Counts in 1..MIN_CELL-1 are small-cell suppressed
+     * (#2430): `cases` and `rate` are null with `suppressed: true`. The finest
+     * complementary cell is unit x Jalali month (#2433, #2438): when any such
+     * cell in the scope is primary-suppressed, the period total is suppressed
+     * too, so it cannot be differenced against disclosed map cells or
+     * overlapping month windows. Population always stays.
+     *
+     * @response array{cases: int|null, population: int|null, rate: float|null, suppressed: bool}
      */
     public function stats(DiseasePeriodRequest $request, DiseaseAggregationService $aggregation): JsonResponse
     {
-        $ids = $request->accessibleIds();
+        $ids = $request->scopedAccessibleIds();
 
         if ($ids === []) {
-            return response()->json(['cases' => 0, 'population' => null, 'rate' => null]);
+            return response()->json([
+                'cases' => 0,
+                'population' => null,
+                'rate' => null,
+                'suppressed' => false,
+            ]);
         }
 
         ['from' => $from, 'to' => $to] = $request->periodBounds();
 
-        /** @var array{cases: int, population: int|null, rate: float|null} $stats */
+        /** @var array{cases: int|null, population: int|null, rate: float|null, suppressed: bool} $stats */
         $stats = $this->cache->remember(
             'disease_maps',
             ScopeCacheKey::hash($ids),
             fn () => $aggregation->scopeStats($request->integer('disease'), $ids, $from, $to),
             60,
             [
-                'v' => 1,
+                'v' => 4,
                 'kind' => 'stats',
                 'disease' => $request->integer('disease'),
                 'from' => $from->toDateString(),
                 'to' => $to->toDateString(),
+                'unit_id' => $request->unitId() ?? 'all',
             ],
         );
 
@@ -79,11 +92,16 @@ class DiseaseMapController extends Controller
     /**
      * The GeoJSON layer: region choropleth below the zoom switch, unit markers
      * above it. Cached under `disease_maps`; the mode and bbox are part of the
-     * key so a viewport never serves another viewport's payload.
+     * key so a viewport never serves another viewport's payload. Every marker,
+     * region feature and `unmapped_cases` aggregate follows the unit x Jalali
+     * month complementary suppression rule (#2438): a constituent 1..MIN_CELL-1
+     * unit-month cell nulls its `cases`/`rate` and sets `suppressed: true`.
+     *
+     * @response array{type: string, features: list<array<string, mixed>>, meta: array{level: string, zoom_switch: int, classes: int, breaks: list<float>, fallback_provinces: int, unmapped_cases: int|null, unmapped_suppressed: bool}}
      */
     public function map(DiseaseMapRequest $request, DiseaseMapService $service): JsonResponse
     {
-        $ids = $request->accessibleIds();
+        $ids = $request->scopedAccessibleIds();
 
         if ($ids === []) {
             return response()->json([
@@ -96,6 +114,7 @@ class DiseaseMapController extends Controller
                     'breaks' => [],
                     'fallback_provinces' => 0,
                     'unmapped_cases' => 0,
+                    'unmapped_suppressed' => false,
                 ],
             ]);
         }
@@ -103,13 +122,14 @@ class DiseaseMapController extends Controller
         ['from' => $from, 'to' => $to] = $request->periodBounds();
 
         $extra = [
-            'v' => 1,
+            'v' => 3,
             'kind' => 'map',
             'disease' => $request->integer('disease'),
             'from' => $from->toDateString(),
             'to' => $to->toDateString(),
             'mode' => $request->zoom() >= DiseaseMapService::ZOOM_SWITCH ? 'unit' : 'region',
             'bbox' => $request->bboxKey(),
+            'unit_id' => $request->unitId() ?? 'all',
         ];
 
         /** @var array{features: list<array<string, mixed>>, meta: array<string, mixed>} $payload */

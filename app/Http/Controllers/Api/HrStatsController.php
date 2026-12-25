@@ -7,7 +7,9 @@ use App\Http\Requests\UnitScopedRequest;
 use App\Models\Person;
 use App\Models\Unit;
 use App\Rules\PerPage;
+use App\Rules\StrictInteger;
 use App\Services\CacheInvalidationServiceInterface;
+use App\Support\ApiError;
 use App\Support\ScopeCacheKey;
 use App\Traits\PersianNormalizer;
 use Illuminate\Http\JsonResponse;
@@ -52,6 +54,8 @@ class HrStatsController extends Controller
 
     /**
      * GET /api/hr/stats — aggregated HR stats.
+     *
+     * @response array{data: array{total_personnel: int, by_unit: array<string, int>, by_semat: array<string, int>, by_tahsil: array<string, int>, by_estekhdam: array<string, int>, by_radif: array<string, int>}}
      */
     public function stats(UnitScopedRequest $request): JsonResponse
     {
@@ -109,6 +113,8 @@ class HrStatsController extends Controller
 
     /**
      * GET /api/hr/vacancies — units with no assigned semat holders.
+     *
+     * @response array{data: list<array{id: int, name: string, parent_id: int|null}>, meta: array{total: int}}
      */
     public function vacancies(UnitScopedRequest $request): JsonResponse
     {
@@ -155,6 +161,8 @@ class HrStatsController extends Controller
 
     /**
      * GET /api/hr/personnel — paginated personnel list with filters.
+     *
+     * @response array{data: list<array<string, mixed>>, links: array{first: string, last: string, prev: string|null, next: string|null}, meta: array{current_page: int, last_page: int, per_page: int, total: int}}
      */
     public function personnel(UnitScopedRequest $request): JsonResponse
     {
@@ -209,9 +217,13 @@ class HrStatsController extends Controller
 
         // Issue #894: see UnitController::index(). 422 instead of a silent one-sided
         // clamp; `min()` kept as defence in depth.
-        $request->validate(['per_page' => ['sometimes', new PerPage(100)]]);
+        // #2293: strict T4 contract — booleans/floats/decimal/exponent strings
+        // and arrays are a 422, not a silent fallback or clamp.
+        $request->validate(['per_page' => ['sometimes', new StrictInteger, new PerPage(100)]]);
         $perPage = min((int) $request->get('per_page', 20), 100);
-        $persons = $query->paginate($perPage);
+        $persons = $query->paginate($perPage)
+            // #2293: T4 links keep the caller's filters and window.
+            ->withQueryString();
 
         // Rebuild the nested relation shape the clients expect
         $items = $persons->getCollection()->map(function ($person) {
@@ -234,6 +246,12 @@ class HrStatsController extends Controller
 
         return response()->json([
             'data' => $items->values(),
+            'links' => [
+                'first' => $persons->url(1),
+                'last' => $persons->url($persons->lastPage()),
+                'prev' => $persons->previousPageUrl(),
+                'next' => $persons->nextPageUrl(),
+            ],
             'meta' => [
                 'current_page' => $persons->currentPage(),
                 'last_page' => $persons->lastPage(),
@@ -246,19 +264,22 @@ class HrStatsController extends Controller
     /**
      * GET /api/hr/personnel/{n_code} — personnel detail; PII fields only for
      * `kargozini|manage_personnel` readers (#1802).
+     *
+     * @response array{data: Person}
      */
-    public function personDetail(UnitScopedRequest $request, string $nCode): JsonResponse
+    public function personDetail(UnitScopedRequest $request, string $n_code): JsonResponse
     {
         $accessibleIds = $request->accessibleIds();
 
         $person = Person::query()
             ->select($this->personColumns($request))
             ->with(['unit:id,name', 'semat:id,name', 'tahsil:id,name', 'estekhdam:id,name', 'radif:id,name'])
-            ->where('n_code', $nCode)
+            ->where('n_code', $n_code)
             ->first();
 
         if (! $person || ! in_array($person->u_id, $accessibleIds)) {
-            return response()->json(['message' => 'Person not accessible.'], 403);
+            // Read path: out-of-scope is a generic 404 (#2287).
+            return ApiError::notFound();
         }
 
         return response()->json(['data' => $person]);

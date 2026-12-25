@@ -72,29 +72,28 @@ class NotificationService
         // the existing row again and repairs the stale cache. Issue #1348:
         // the invalidation is a version bump on the `notifications` namespace
         // the bell reads, not a key forget — and on `tools_stats`, whose
-        // counts include this row.
-        $cache = app(CacheInvalidationServiceInterface::class);
-        $cache->increment('notifications');
-        $cache->increment('tools_stats');
+        // counts include this row. #2305: defer the bumps to afterCommit so
+        // callers can write a comment/reaction and its notifications in one
+        // transaction (and a rollback leaves the bell cache untouched).
+        DB::afterCommit(function (): void {
+            $cache = app(CacheInvalidationServiceInterface::class);
+            $cache->increment('notifications');
+            $cache->increment('tools_stats');
+        });
 
         return $notification;
     }
 
     public static function notifyUnit(int $unitId, string $type, string $title, ?string $body = null, ?string $url = null): void
     {
-        // #1927: resolve recipients with the same base scope definition as
-        // AccessService::accessibleUnitIds() — a pivot row for this unit, or,
-        // only when the user has no pivot row at all, the person's HR unit.
-        // The two halves MUST stay grouped: an ungrouped orWhere would break
-        // precedence and drop the whereDoesntHave('units') condition.
+        // #1830/#2321: membership (`user_units`) is the sole source of scope;
+        // a person's HR `u_id` is never consulted here and never creates a
+        // recipient. A pivot-less account has an empty scope, so it cannot
+        // open the ticket and must not receive its code and subject through
+        // a notification. Recipients remain direct members of the target
+        // unit only — parent-unit fan-out is deliberately unchanged.
         $userIds = User::query()
-            ->where(function ($q) use ($unitId): void {
-                $q->whereHas('units', fn ($q) => $q->where('units.id', $unitId))
-                    ->orWhere(function ($q) use ($unitId): void {
-                        $q->whereDoesntHave('units')
-                            ->whereHas('person', fn ($q) => $q->where('u_id', $unitId));
-                    });
-            })
+            ->whereHas('units', fn ($q) => $q->where('units.id', $unitId))
             ->pluck('id');
 
         if ($userIds->isEmpty()) {

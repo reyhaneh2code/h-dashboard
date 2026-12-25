@@ -103,13 +103,12 @@ npm run build   # produces public/build/manifest.json — REQUIRED
 
 ## 5. Database + Redis (Docker)
 
-The repo ships `docker-compose-pgsql-.yml` (PostGIS 16-3.4, Redis, pgAdmin,
-phpRedisAdmin):
-
-```bash
-docker compose -f docker-compose-pgsql-.yml up -d
-docker ps     # wait until h-dashboard-postgis shows (healthy)
-```
+The repo ships `docker-compose-pgsql-.yml` (PostGIS 16-3.4 and Redis). The
+compose file interpolates `DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD` and
+`REDIS_PASSWORD` from `.env`, so complete §6 first — create `.env` and replace
+the template passwords **before** the first `up`. The optional pgAdmin /
+phpRedisAdmin UIs are **not** started by default — they live in
+`docker-compose-pgsql-tools.yml` behind the explicit `tools` profile.
 
 > **Postgres password gotcha:** `POSTGRES_PASSWORD` only applies on FIRST init
 > of the `postgis_data` volume. To change it on an existing volume:
@@ -118,6 +117,34 @@ docker ps     # wait until h-dashboard-postgis shows (healthy)
 > docker exec -it h-dashboard-postgis psql -U <user> -d <db> \
 >   -c "ALTER USER <user> WITH PASSWORD '<new>';"
 > ```
+
+Once §6 has created and edited `.env`, start the stack there (before
+`php artisan migrate`).
+
+**Redis durability and memory (#2334).** Redis holds cache, sessions and the
+queue, so `docker-compose-pgsql-.yml` runs it with `--appendonly yes
+--appendfsync everysec` and a bounded `--maxmemory` (default `256mb`, tune via
+`REDIS_MAXMEMORY`) using `--maxmemory-policy volatile-lru`. AOF trades disk
+space and fsync I/O for durability: a crash loses at most about one second of
+writes instead of everything since the last RDB snapshot. `volatile-lru`
+evicts only keys carrying a TTL — cache entries and sessions — under memory
+pressure, while non-expiring queue keys are protected; if queue backlog alone
+fills `maxmemory`, writes fail rather than silently dropping queued jobs, so
+size the cap for your job volume and monitor used memory. Existing deployments
+that need a different cap can set `REDIS_MAXMEMORY` in the shell environment
+when running compose.
+
+**Optional admin UIs.** To use pgAdmin or phpRedisAdmin, opt in with the tools
+override and set `PGADMIN_DEFAULT_PASSWORD` (required; there is no default):
+
+```bash
+PGADMIN_DEFAULT_PASSWORD='<choose-a-strong-password>' \
+  docker compose -f docker-compose-pgsql-.yml \
+    -f docker-compose-pgsql-tools.yml --profile tools up -d
+```
+
+Both UIs bind to `127.0.0.1` only. Leave the tools profile disabled on
+production hosts unless you need it.
 
 ---
 
@@ -136,8 +163,9 @@ nano .env
 > remain the template value. `POSTGRES_PASSWORD` only applies on the first init
 > of the `postgis_data` volume (see §5), so change it now or not at all.
 >
-> The compose files publish every port on **127.0.0.1 only**: Postgres, Redis,
-> pgAdmin and phpRedisAdmin are reachable from this host and not from the LAN.
+> The compose files publish every port on **127.0.0.1 only**: Postgres and Redis
+> — plus pgAdmin and phpRedisAdmin when the optional tools override is enabled —
+> are reachable from this host and not from the LAN.
 > To expose one on purpose, change its mapping in your local copy to
 > `0.0.0.0:<host>:<container>` — do not commit that change.
 
@@ -150,6 +178,12 @@ APP_DEBUG=false
 APP_URL=http://your-host.example.com        # canonical public URL
 CSP_ENFORCING=false                          # flip to true at go-live — see §13
 
+# Logging (#2277): daily rotation, bounded retention, info level.
+LOG_CHANNEL=stack
+LOG_STACK=daily
+LOG_LEVEL=info
+LOG_DAILY_DAYS=14
+
 DB_CONNECTION=pgsql
 DB_HOST=127.0.0.1
 DB_PORT=5432
@@ -157,7 +191,7 @@ DB_DATABASE=h_dashboard
 DB_USERNAME=...
 DB_PASSWORD=...
 
-CACHE_DRIVER=redis
+CACHE_STORE=redis
 SESSION_DRIVER=redis
 QUEUE_CONNECTION=redis
 REDIS_HOST=127.0.0.1
@@ -168,14 +202,47 @@ ZABBIX_URL=http://127.0.0.1:8443/api_jsonrpc.php
 ZABBIX_TOKEN=...
 ZABBIX_OUT_ITEM_ID=...    # Zabbix itemid — outbound interface
 ZABBIX_IN_ITEM_ID=...     # Zabbix itemid — inbound interface
-# Map tiles: only TILE_URL_TEMPLATE has any effect (TILE_SERVER_* were retired in #1508).
-TILE_URL_TEMPLATE=https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png
+
+SENTRY_LARAVEL_DSN=       # empty = disabled; activation in §14
+MONITORING_FAILED_JOBS_THRESHOLD=1
+MONITORING_CERT_WARN_DAYS=21
+
+# ── Map gateway (#2194) ──
+# One host and scheme for tiles, routing and geocoding; each service adds its
+# own gateway port and path prefix. Change MAP_SERVER_SCHEME to https once.
+MAP_SERVER_IP=127.0.0.1
+MAP_SERVER_SCHEME=http
+MAP_TILES_PORT=8080
+MAP_TILES_PATH=/tiles
+MAP_ROUTING_PORT=8080
+MAP_ROUTING_PATH=/routing
+MAP_GEOCODING_PORT=8080
+MAP_GEOCODING_PATH=/nominatim
+# Optional tile override (public OSM or a same-origin proxy). Leave EMPTY to
+# use the shared Gateway; only a non-empty value overrides it.
+TILE_URL_TEMPLATE=
+
+# Off-host backup copy (#2270) — a disk name from config/filesystems.php;
+# empty = local-only. Credentials stay in the disk's own env vars.
+BACKUP_OFFHOST_DISK=
+BACKUP_OFFHOST_PATH=backups
 ```
 
 `ZABBIX_OUT_ITEM_ID` / `ZABBIX_IN_ITEM_ID` feed the 5-minute traffic sync; with
 either unset the sync records a failed run and the dashboard sync banner flags
 it. The `/it/networks` and `/it/wireless` widgets read the item IDs registered
 in `zabbix_devices` instead (#1621).
+
+**Logging and retention (#2277).** `.env.example.pgsql` ships the production
+profile shown above: the `daily` channel writes `storage/logs/laravel-YYYY-MM-DD.log`
+and deletes files older than `LOG_DAILY_DAYS` (a `0` is clamped to `1` so
+retention is always bounded), and `LOG_LEVEL=info` keeps debug payloads out of
+production logs. The application rotates and prunes its own log, so no external
+`logrotate` entry is needed for `storage/logs/`. The `config/logging.php`
+fallback enforces the same `daily` + `info` defaults for `APP_ENV=production`
+when the `LOG_*` keys are absent; any `LOG_STACK`/`LOG_LEVEL` set explicitly in
+`.env` still wins, so an existing deployment that still sets `LOG_STACK=single`
+or `LOG_LEVEL=debug` must update `.env` and run `php artisan config:clear`.
 
 `APP_URL` is the canonical public URL — it no longer has to equal the host the
 browser uses. The GIS map and the Zabbix charts call `/api/*` with the session
@@ -192,6 +259,17 @@ pinned in `TRUSTED_PROXIES` (#855); forced on a plain-`http` deployment it
 reproduces the #1003 419 "Page Expired" login wall. The full rationale sits
 beside the key in `.env.example.pgsql` — read it there instead of duplicating it
 here. It is checked again at go-live in §13.4.
+
+Start the stack now that `.env` exists with your passwords:
+
+```bash
+docker compose -f docker-compose-pgsql-.yml up -d
+docker ps     # wait until h-dashboard-postgis shows (healthy)
+```
+
+> Re-running `up` after editing `.env` does not re-apply `POSTGRES_PASSWORD` to
+> an existing `postgis_data` volume (see §5) — change passwords here, before
+> the first start.
 
 Initialize the app:
 
@@ -466,8 +544,14 @@ Scheduler cron (`crontab -e` as the app user) — runs recurring todos, due
 maintenance, archives, daily reports, Zabbix sync:
 
 ```cron
-* * * * * cd /home/dashboard/h-dashboard && php artisan schedule:run >> /dev/null 2>&1
+* * * * * cd /home/dashboard/h-dashboard && php artisan schedule:run >> storage/logs/scheduler.log 2>&1
 ```
+
+The scheduler now also runs `php artisan ops:check` every five minutes
+(issue #2333): it evaluates the `MONITORING_*` thresholds, writes alerts to the
+Laravel log and admin bell notifications, and updates the `scheduler_heartbeats`
+row (`task = ops:check`). Check that heartbeat after §12/§14 to confirm the
+scheduler is alive.
 
 ---
 
@@ -477,7 +561,10 @@ maintenance, archives, daily reports, Zabbix sync:
 curl -I http://localhost/            # expect 302 -> /login (auth guard)
 curl -I http://localhost/login       # expect 200
 curl -I http://localhost/build/manifest.json   # expect 200
-tail -f storage/logs/laravel.log     # watch for errors while you log in via browser
+curl -fsS -H 'Accept: application/json' http://localhost/up      # liveness (boot check)
+curl -fsS http://localhost/ready     # readiness (DB, Redis, queue) — see §14
+tail -f storage/logs/laravel-*.log  # daily-rotated log; watch for errors while you log in via browser
+df -h /home/dashboard/h-dashboard/storage  # log retention must keep this from filling up
 systemctl status nginx php8.5-fpm h-dashboard-queue h-dashboard-queue-maintenance h-dashboard-queue-reports
 docker ps                            # postgis healthy, redis up
 ```
@@ -489,21 +576,28 @@ login paths key on `n_code` (web: `resources/views/livewire/auth/login.blade.php
 API: `POST /api/login`, `routes/api.php:30-38`).
 
 - **Non-production install** (the template's default `APP_ENV=local`): the seed
-  created three demo accounts in `database/seeders/UsersTableSeeder.php`, and
-  `RoleSeeder` gave them the `admin` role. Log in with one of those national
-  codes and the shared demo password defined in that same seeder. These are
-  demo credentials only: never seed a production database this way, never reuse
-  that password, and treat the seeder's values as public.
-  `UsersTableSeeder::isAllowed()` refuses to run in production.
-- **Production install** (`APP_ENV=production`): the seed creates **no
-  administrator**. `UsersTableSeeder` is skipped; `RoleSeeder` only promotes
-  user ids 1–3, which do not exist on a fresh database; and the staff accounts
-  from `database/seeders/PersonUserFromDeviceSeeder.php` carry only
-  `expert`/`user`/`unit_manager` — none is an administrator. There is **no
-  in-repo artisan command** for this yet. Provision the administrator out of
-  band before §13 (the go-live soak needs a login), from the app root with the
-  deployment's `.env`. Note that `php artisan tinker` is **not** available here:
-  §4 installs `--no-dev` and `laravel/tinker` is a dev dependency.
+  creates three demo accounts in `database/seeders/UsersTableSeeder.php`, the
+  device-derived staff accounts from
+  `database/seeders/PersonUserFromDeviceSeeder.php`, and demo
+  tickets/todos/activity rows. `RoleSeeder` gives user ids 1–3 the `admin`
+  role. Log in with one of the demo national codes and the shared demo
+  password defined in `UsersTableSeeder`. These are demo credentials only:
+  never seed a production database this way, never reuse that password, and
+  treat the seeders' values as public.
+- **Production install** (`APP_ENV=production`): **the seed is reference data
+  only.** `UsersTableSeeder`, `PersonUserFromDeviceSeeder`, `TicketSeeder`,
+  `TodoSeeder` and `ActivityLogSeeder` each refuse to run in production
+  (`isAllowed()`), so the seed creates **zero user/staff accounts** and
+  **zero demo tickets/todos/activity rows** — also on every re-seed. Reference
+  data (boundaries, lookups, unit types/units, persons, diseases, hardware and
+  Zabbix devices) still seeds, and `RoleSeeder` still creates the roles and
+  permissions; it no longer promotes user ids 1–3 in production, so a re-seed
+  cannot grant `admin` to an existing account. Consequently the seed creates
+  **no administrator**. There is **no in-repo artisan command** for that yet.
+  Provision the administrator out of band before §13 (the go-live soak needs a
+  login), from the app root with the deployment's `.env`. Note that
+  `php artisan tinker` is **not** available here: §4 installs `--no-dev` and
+  `laravel/tinker` is a dev dependency.
 
   ```bash
   read -rsp 'admin national code: ' ADMIN_N_CODE; echo
@@ -532,6 +626,34 @@ API: `POST /api/login`, `routes/api.php:30-38`).
 After logging in, open a few pages — especially `/hr-dashboard`, which
 exercises Livewire view compilation.
 
+### Backup, off-host copy and restore drill (#2270)
+
+A full backup covers all 37 registered tables (including the five Spatie
+role/permission tables) plus the attachment bytes, written to
+`storage/app/private/backup/scheduled/`. To copy every completed archive to
+another host/object store, set the off-host disk in `.env`:
+
+```ini
+BACKUP_OFFHOST_DISK=s3          # any disk defined in config/filesystems.php
+BACKUP_OFFHOST_PATH=h-dashboard/backups
+```
+
+Leave `BACKUP_OFFHOST_DISK` empty for local-only backups. Credentials belong
+only in the disk's own environment variables or secret store — never in
+`config/backup.php` or the repository. Verify the copy with a manual run:
+
+```bash
+php artisan config:clear
+php artisan backup:create
+# then confirm the reported archive filename exists under the off-host path
+```
+
+After enabling it, and before go-live, run a restore drill against a throwaway
+PostgreSQL database and temporary storage path — never production. The
+procedure, verification queries and cleanup steps are in
+`docs/operations/backup-restore-drill.md`; the automated drill is
+`TMPDIR="$PWD/storage/framework/testing/tmp" composer test -- tests/Feature/BackupRestoreDrillTest.php`.
+
 ---
 
 ## 13. Go-live checklist (production)
@@ -552,7 +674,7 @@ Log in and walk the pages the CI gate covers — `/login`, `/dashboard`, `/map`,
 `/reports/tickets`, `/units` and `/settings` — then read the report backlog:
 
 ```bash
-grep 'csp-report' storage/logs/laravel.log | tail -n 50
+grep 'csp-report' storage/logs/laravel-*.log | tail -n 50
 ```
 
 **Blocking** is a `script-src` / `connect-src` / `default-src` violation on a
@@ -623,6 +745,43 @@ default (§6), and a deployment left on `true` leaks stack traces on every error
   deployment's ops log: the reason, the owner, and the date you will re-run
   13.1–13.3 — then re-run them at each release. Leaving it undated is the
   failure this section exists to prevent.
+
+---
+
+## 14. Readiness, monitoring and Sentry
+
+`/up` is only a liveness/boot check. Add `/ready` to the load balancer or
+uptime checker — it checks PostgreSQL, Redis and the queue connection and
+returns 503 without leaking error details when a dependency is down:
+
+```bash
+curl -fsS http://127.0.0.1/ready
+# {"status":"ok","checks":{"database":true,"redis":true,"queue":true}}
+```
+
+Alert thresholds for failed jobs, disk usage and certificate expiry are
+configured in `config/monitoring.php` and its `MONITORING_*` env keys (for
+example `MONITORING_FAILED_JOBS_THRESHOLD`, `MONITORING_DISK_WARN_PERCENT`,
+`MONITORING_CERT_WARN_DAYS`). The env template ships safe defaults; set
+`MONITORING_CERT_ENABLED=true` and `MONITORING_CERT_HOST` after TLS is in place.
+The scheduler runs `php artisan ops:check` every five minutes. It evaluates
+those thresholds in-repo, logs each alert, records a `monitoring_alert` bell
+notification for admins, and writes the `scheduler_heartbeats` row
+(`task = ops:check`, `last_run_at`). Integration with an external paging
+service is intentionally left to the operator; log + notification record is the
+default delivery channel. Run `php artisan ops:check` manually to test it and
+confirm `scheduler_heartbeats.last_run_at` advances. The full alert queries,
+systemd timer example and `send_default_pii` notes are in
+[docs/operations/monitoring.md](docs/operations/monitoring.md).
+
+Sentry is installed but off by default (`SENTRY_LARAVEL_DSN` empty, so no
+external traffic). To enable it, set the DSN in `.env`, keep
+`send_default_pii` false, rebuild cached config and send a probe event:
+
+```bash
+php artisan config:clear && php artisan optimize
+php artisan sentry:test
+```
 
 ---
 

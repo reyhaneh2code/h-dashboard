@@ -15,6 +15,17 @@ return new class extends Component
 {
     use Toast;
 
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route gate
+     * (`role_or_permission:calendar`) does not run on `/livewire/update`, so
+     * `getEvents()` — rendered from `with()` — stayed reachable after a
+     * mid-session revoke. `boot()` re-authorizes on mount AND hydrate.
+     */
+    public function boot(): void
+    {
+        $this->authorize('calendar');
+    }
+
     public bool $showHelpModal = false;
 
     public bool $modal = false;
@@ -223,7 +234,7 @@ return new class extends Component
                 ->get()
                 ->map(function ($ticket) {
                     $priorityColors = ['urgent' => '#ef4444', 'normal' => '#f59e0b', 'low' => '#6b7280'];
-                    $priorityLabels = ['urgent' => 'فوری', 'normal' => 'عادی', 'low' => 'کم‌اهمیت'];
+                    $priorityLabels = Ticket::PRIORITY_LABELS;
 
                     return [
                         'id' => 'ticket-'.$ticket->id,
@@ -464,19 +475,48 @@ return new class extends Component
             return;
         }
 
-        $todo = Todo::updateOrCreate(
-            ['id' => $this->editingId],
-            [
+        if ($this->editingId) {
+            // #2345: an edit must never create a row. `updateOrCreate` used to
+            // insert an ownerless replacement when the todo was deleted between
+            // edit-load and save (resurrection), and the scope check above ran
+            // outside any lock. Re-read the target under `FOR UPDATE`, re-check
+            // access against the locked row, and fail cleanly when it is gone.
+            $updated = \Illuminate\Support\Facades\DB::transaction(function () use ($startMildadi, $endMildadi): bool {
+                $todo = Todo::query()->whereKey($this->editingId)->lockForUpdate()->first();
+
+                if ($todo === null || ! $this->isTodoAccessible($todo)) {
+                    return false;
+                }
+
+                // `is_completed` is deliberately absent: completion is owned by
+                // the locked toggle, and writing the modal's stale copy here
+                // undid a concurrent (correct) toggle.
+                $todo->update([
+                    'title' => $this->title,
+                    'start_at' => $startMildadi,
+                    'end_at' => $endMildadi,
+                    'unit_id' => $this->unit_id,
+                ]);
+
+                return true;
+            });
+
+            if (! $updated) {
+                $this->error('این تسک دیگر وجود ندارد');
+
+                return;
+            }
+        } else {
+            // #2345: `user_id` belongs in the INSERT itself. A separate
+            // follow-up update left an ownerless row behind when it failed.
+            Todo::create([
                 'title' => $this->title,
                 'start_at' => $startMildadi,
                 'end_at' => $endMildadi,
                 'is_completed' => $this->is_completed,
                 'unit_id' => $this->unit_id,
-            ]
-        );
-
-        if (! $this->editingId) {
-            $todo->update(['user_id' => Auth::id()]);
+                'user_id' => Auth::id(),
+            ]);
         }
 
         $this->success('با موفقیت ذخیره شد');

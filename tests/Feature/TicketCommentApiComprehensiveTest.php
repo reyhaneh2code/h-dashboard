@@ -14,6 +14,7 @@ use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Session;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Spatie\Permission\Models\Permission;
 use Spatie\Permission\Models\Role;
 use Spatie\Permission\PermissionRegistrar;
@@ -160,6 +161,38 @@ class TicketCommentApiComprehensiveTest extends TestCase
         return $user;
     }
 
+    /**
+     * #2246: build a comment actor in the ticket's unit WITHOUT the admin role
+     * or any permission beyond the ones asked for. The old route gate
+     * (`permission:manage_unit_tickets`) was only ever exercised through the
+     * admin-role users above, which is how the gap stayed hidden.
+     *
+     * @param  list<string>  $permissions
+     * @return array{user: User, token: string}
+     */
+    protected function makeCommentActor(array $permissions): array
+    {
+        $nCode = (string) fake()->unique()->numerify('##########');
+
+        Person::create([
+            'n_code' => $nCode,
+            'f_name' => 'کاربر',
+            'l_name' => 'کامنت',
+            't_id' => $this->lookupIds['tId'],
+            'e_id' => $this->lookupIds['eId'],
+            's_id' => $this->lookupIds['sId'],
+            'r_id' => $this->lookupIds['rId'],
+            'u_id' => $this->unit->id,
+        ]);
+
+        $user = User::create(['n_code' => $nCode, 'password' => Hash::make('password')]);
+        $user->givePermissionTo($permissions);
+        app()[PermissionRegistrar::class]->forgetCachedPermissions();
+        $user->units()->attach($this->unit->id, ['role' => 'staff', 'is_primary' => true]);
+
+        return ['user' => $user, 'token' => $this->createApiToken($user, ['tickets:write'])];
+    }
+
     // ─── Index ───────────────────────────────────────────────────────────
 
     public function test_index_lists_only_root_comments(): void
@@ -172,6 +205,46 @@ class TicketCommentApiComprehensiveTest extends TestCase
         $response = $this->apiGet("/api/tickets/{$this->ticket->id}/comments", $this->authToken);
         $response->assertStatus(200);
         $this->assertEquals(2, $response->json('meta.total')); // only roots
+    }
+
+    /**
+     * #2293: the list response carries the T4 envelope (`data` + `links` +
+     * `meta`), and its links preserve the caller's filters and window.
+     */
+    public function test_index_includes_links_preserving_threaded_and_window(): void
+    {
+        $this->authAsUserA();
+        $this->makeComment(['body' => 'ریشه ۱']);
+        $this->makeComment(['body' => 'ریشه ۲']);
+
+        $base = "/api/tickets/{$this->ticket->id}/comments";
+
+        $first = $this->apiGet("{$base}?threaded=true&per_page=1&page=1", $this->authToken);
+        $first->assertStatus(200)
+            ->assertJsonStructure([
+                'data',
+                'links' => ['first', 'last', 'prev', 'next'],
+                'meta' => ['current_page', 'last_page', 'per_page', 'total'],
+            ]);
+
+        $this->assertCount(1, $first->json('data'));
+        $this->assertSame(1, $first->json('meta.current_page'));
+        $this->assertSame(2, $first->json('meta.last_page'));
+        $this->assertSame(1, $first->json('meta.per_page'));
+        $this->assertSame(2, $first->json('meta.total'));
+
+        $links = $first->json('links');
+        $this->assertNull($links['prev']);
+        $this->assertSame(1, (int) $this->queryValue($links['first'], 'page'));
+        $this->assertSame(2, (int) $this->queryValue($links['next'], 'page'));
+        $this->assertSame(2, (int) $this->queryValue($links['last'], 'page'));
+        $this->assertSame('1', $this->queryValue($links['next'], 'per_page'));
+        $this->assertSame('true', $this->queryValue($links['next'], 'threaded'));
+
+        $last = $this->apiGet("{$base}?threaded=true&per_page=1&page=2", $this->authToken);
+        $last->assertStatus(200)->assertJsonPath('meta.current_page', 2);
+        $this->assertNull($last->json('links.next'));
+        $this->assertSame(1, (int) $this->queryValue($last->json('links.prev'), 'page'));
     }
 
     public function test_index_threaded_includes_children(): void
@@ -291,20 +364,17 @@ class TicketCommentApiComprehensiveTest extends TestCase
         // #1189: threaded children follow the same body-only contract.
         $this->assertArrayNotHasKey('body_html', $child);
 
-        // The relation no longer force-loads `user.person` (#1177); the list
-        // requests it explicitly with the display-only column list (#1689).
-        $this->assertArrayHasKey('person', $child['user']);
-        $this->assertSame($this->user->n_code, $child['user']['person']['n_code']);
+        // #2144: the author object is the same flat actor shape as every other
+        // ticket/comment payload — a display name, not a nested Person (#1689).
+        $this->assertFlatActor($child['user'], $this->user->n_code, 'علی محمدی');
     }
 
     /**
-     * #1689: a reply author is a display name, not a Person record. `Person` has
-     * no `$hidden`, so an unconstrained `children.user.person` eager load shipped
-     * `phone`, `birth_date`, `hire_date` and the four `*_folded` search columns to
-     * every lowest-privilege ticket reader. `n_code` stays: it is the owner key of
-     * `User::person()` and the top-level author already exposes it.
+     * #2144: the root author and every reply author share ONE flat actor shape
+     * (`id`, `n_code`, `name`, `is_active`). The #1689 PII constraint still
+     * holds: no nested Person record reaches the client.
      */
-    public function test_reply_author_person_is_display_only_in_list_and_detail(): void
+    public function test_comment_authors_expose_a_flat_display_name_in_list_and_detail(): void
     {
         $replyAuthor = $this->makeScopedUser($this->unit->id);
         $replyAuthor->person->update([
@@ -322,23 +392,21 @@ class TicketCommentApiComprehensiveTest extends TestCase
 
         $token = $this->makeLowPrivilegeReaderToken($this->unit->id);
 
+        // `Person` normalizes Persian characters on write, so read the stored
+        // names back instead of hardcoding the pre-normalized literals.
+        $rootName = trim($this->user->person->f_name.' '.$this->user->person->l_name);
+        $replyName = trim($replyAuthor->person->f_name.' '.$replyAuthor->person->l_name);
+
         $list = $this->apiGet("/api/tickets/{$this->ticket->id}/comments?threaded=true", $token);
         $list->assertStatus(200);
-        $this->assertDisplayOnlyReplyPerson($list->json('data.0.children.0.user.person'), $replyAuthor);
 
-        // The reply author's `user` object now matches `show()` and the root author.
-        $childUser = array_keys($list->json('data.0.children.0.user'));
-        sort($childUser);
-        $this->assertSame(['id', 'n_code', 'person'], $childUser);
-
-        // The root author contract is unchanged: `id, n_code`, no person.
-        $rootUser = array_keys($list->json('data.0.user'));
-        sort($rootUser);
-        $this->assertSame(['id', 'n_code'], $rootUser);
+        $this->assertFlatActor($list->json('data.0.user'), $this->user->n_code, $rootName);
+        $this->assertFlatActor($list->json('data.0.children.0.user'), $replyAuthor->n_code, $replyName);
 
         $detail = $this->apiGet("/api/tickets/{$this->ticket->id}/comments/{$root->id}", $token);
         $detail->assertStatus(200);
-        $this->assertDisplayOnlyReplyPerson($detail->json('data.children.0.user.person'), $replyAuthor);
+        $this->assertFlatActor($detail->json('data.user'), $this->user->n_code, $rootName);
+        $this->assertFlatActor($detail->json('data.children.0.user'), $replyAuthor->n_code, $replyName);
     }
 
     /** Lowest read privilege: `tickets:read` + `view_all_tickets`, no admin/write. */
@@ -365,18 +433,23 @@ class TicketCommentApiComprehensiveTest extends TestCase
         return $this->createApiToken($reader, ['tickets:read']);
     }
 
-    /** @param array<string, mixed>|null $person */
-    protected function assertDisplayOnlyReplyPerson(?array $person, User $author): void
+    /**
+     * Exact flat actor contract for #2144, plus the #1689 guarantee that the
+     * nested Person record (phone, birth_date, `*_folded`, …) never leaks.
+     *
+     * @param  array<string, mixed>|null  $actor
+     */
+    protected function assertFlatActor(?array $actor, string $nCode, string $name): void
     {
-        $this->assertNotNull($person, 'The reply author person relation must still load.');
-        $this->assertSame($author->n_code, $person['n_code']);
+        $this->assertNotNull($actor);
 
-        $keys = array_keys($person);
+        $keys = array_keys($actor);
         sort($keys);
+        $this->assertSame(['id', 'is_active', 'n_code', 'name'], $keys);
 
-        // Exact keys: `phone`, `birth_date`, `hire_date` and every `*_folded`
-        // column must be absent, and a future un-hidden column fails loudly.
-        $this->assertSame(['f_name', 'id', 'l_name', 'n_code'], $keys);
+        $this->assertSame($nCode, $actor['n_code']);
+        $this->assertSame($name, $actor['name']);
+        $this->assertTrue($actor['is_active']);
     }
 
     /**
@@ -394,11 +467,12 @@ class TicketCommentApiComprehensiveTest extends TestCase
         $this->assertArrayNotHasKey('children', $response->json('data.0'));
     }
 
-    public function test_index_out_of_scope_403(): void
+    public function test_index_out_of_scope_404(): void
     {
         $this->authAsUserB();
+        // API audit: out-of-scope reads answer 404, not 403.
         $this->apiGet("/api/tickets/{$this->ticket->id}/comments", $this->authToken)
-            ->assertStatus(403);
+            ->assertStatus(404);
     }
 
     // ─── Store ───────────────────────────────────────────────────────────
@@ -408,6 +482,60 @@ class TicketCommentApiComprehensiveTest extends TestCase
         $this->authAsUserA();
         $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [], $this->authToken)
             ->assertStatus(422);
+    }
+
+    /**
+     * #2192: `parent_id` is a bigint FK. Without `integer` the raw value
+     * reached the existence verifier and PostgreSQL raised `22P02`/`22003`,
+     * answered as a 500 instead of a 422.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function malformedParentIdProvider(): array
+    {
+        return [
+            'non-numeric string' => ['abc'],
+            'overflowing integer' => ['9999999999999999999'],
+        ];
+    }
+
+    #[DataProvider('malformedParentIdProvider')]
+    public function test_store_rejects_non_integer_parent_id(string $value): void
+    {
+        $this->authAsUserA();
+
+        $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [
+            'body' => 'پاسخ با شناسه غیرعددی',
+            'parent_id' => $value,
+        ], $this->authToken)->assertStatus(422)
+            ->assertJsonValidationErrors('parent_id');
+
+        $this->assertSame(0, TicketComment::query()
+            ->where('body', 'پاسخ با شناسه غیرعددی')
+            ->count());
+    }
+
+    /**
+     * #2218: `integer` accepts a JSON `true` (`filter_var(true) === 1`), so
+     * `parent_id: true` resolved to comment 1 and created the reply there.
+     */
+    public function test_store_rejects_a_boolean_parent_id_with_422(): void
+    {
+        $this->makeComment(['body' => 'ریشه بولی']);
+        DB::table('ticket_comments')->where('body', 'ریشه بولی')->update(['id' => 1]);
+        $this->resyncSequence('ticket_comments');
+
+        $this->authAsUserA();
+
+        $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [
+            'body' => 'پاسخ با شناسه بولی',
+            'parent_id' => true,
+        ], $this->authToken)->assertStatus(422)
+            ->assertJsonValidationErrors('parent_id');
+
+        $this->assertSame(0, TicketComment::query()
+            ->where('body', 'پاسخ با شناسه بولی')
+            ->count());
     }
 
     public function test_store_rejects_parent_from_other_ticket(): void
@@ -503,6 +631,20 @@ class TicketCommentApiComprehensiveTest extends TestCase
 
     // ─── Show ────────────────────────────────────────────────────────────
 
+    public function test_comment_serializes_null_system_event_and_integer_user_id(): void
+    {
+        $this->authAsUserA();
+        $comment = $this->makeComment(['body' => 'سیستمی']);
+
+        $response = $this->apiGet("/api/tickets/{$this->ticket->id}/comments/{$comment->id}", $this->authToken);
+        $response->assertStatus(200);
+
+        $this->assertArrayHasKey('system_event', $response->json('data'));
+        $this->assertNull($response->json('data.system_event'));
+        $this->assertIsInt($response->json('data.user_id'));
+        $this->assertSame($this->user->id, $response->json('data.user_id'));
+    }
+
     public function test_show_returns_comment(): void
     {
         $this->authAsUserA();
@@ -520,7 +662,47 @@ class TicketCommentApiComprehensiveTest extends TestCase
             ->assertJsonMissingPath('data.children.0.body_html');
     }
 
-    public function test_show_comment_from_other_ticket_403(): void
+    /**
+     * #2144: the raw-model comment responses (store/update) expose the same
+     * flat author name as the list/detail responses.
+     */
+    public function test_store_and_update_comment_expose_the_author_name(): void
+    {
+        $this->authAsUserA();
+
+        $created = $this->apiPost("/api/tickets/{$this->ticket->id}/comments", ['body' => 'تازه'], $this->authToken);
+        $created->assertStatus(201)
+            ->assertJsonPath('data.user.name', 'علی محمدی')
+            ->assertJsonPath('data.user.n_code', $this->user->n_code)
+            ->assertJsonPath('data.user.is_active', true);
+
+        $commentId = $created->json('data.id');
+
+        $this->apiPut("/api/tickets/{$this->ticket->id}/comments/{$commentId}", ['body' => 'ویرایش'], $this->authToken)
+            ->assertStatus(200)
+            ->assertJsonPath('data.user.name', 'علی محمدی');
+    }
+
+    /**
+     * #2186: invalid `{ticket}`/`{comment}` segments must 404 at the route
+     * constraint, not 500 from PostgreSQL rejecting the bigint comparison.
+     */
+    public function test_invalid_comment_id_returns_404(): void
+    {
+        $this->authAsUserA();
+        $base = "/api/tickets/{$this->ticket->id}/comments";
+
+        $this->apiGet("{$base}/abc", $this->authToken)->assertNotFound();
+        $this->apiGet("{$base}/9999999999999999999", $this->authToken)->assertNotFound();
+        // Numeric but missing: normal 404 from implicit binding.
+        $this->apiGet("{$base}/999999", $this->authToken)->assertNotFound();
+
+        $this->apiPut("{$base}/abc", ['body' => 'x'], $this->authToken)->assertNotFound();
+        $this->apiDelete("{$base}/9999999999999999999", $this->authToken)->assertNotFound();
+        $this->apiGet('/api/tickets/abc/comments', $this->authToken)->assertNotFound();
+    }
+
+    public function test_show_comment_from_other_ticket_404(): void
     {
         $this->authAsUserA();
         $otherTicket = Ticket::create([
@@ -530,8 +712,9 @@ class TicketCommentApiComprehensiveTest extends TestCase
         ]);
         $foreign = $this->makeComment(['ticket_id' => $otherTicket->id]);
 
+        // API audit: an unaddressable read answers 404, not 403.
         $this->apiGet("/api/tickets/{$this->ticket->id}/comments/{$foreign->id}", $this->authToken)
-            ->assertStatus(403);
+            ->assertStatus(404);
     }
 
     // ─── Update ──────────────────────────────────────────────────────────
@@ -571,6 +754,92 @@ class TicketCommentApiComprehensiveTest extends TestCase
         ], $this->authToken)->assertStatus(200)
             ->assertJsonPath('data.body', 'ویرایش درست')
             ->assertJsonMissingPath('data.body_html');
+    }
+
+    /**
+     * #2246: the route gate must be no narrower than the author rule the
+     * controller enforces (`canBeEditedBy`/`canBeDeletedBy`). An author with
+     * only `create_ticket` — no `manage_unit_tickets`, no admin role — reaches
+     * the controller and edits then deletes their own comment.
+     */
+    public function test_author_without_manage_can_edit_and_delete_own_comment(): void
+    {
+        $author = $this->makeCommentActor(['create_ticket']);
+        $comment = $this->makeComment(['user_id' => $author['user']->id]);
+        $base = "/api/tickets/{$this->ticket->id}/comments/{$comment->id}";
+
+        $this->apiPut($base, ['body' => 'ویرایش نویسنده'], $author['token'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.body', 'ویرایش نویسنده');
+
+        $this->apiDelete($base, $author['token'])->assertStatus(200);
+
+        $this->assertSoftDeleted('ticket_comments', ['id' => $comment->id]);
+    }
+
+    /**
+     * #2246 negative control: a same-unit, in-scope `create_ticket` holder who
+     * is NOT the author passes the route gate and dies on the controller's
+     * author rule — the 403 message proves `canBeEditedBy`/`canBeDeletedBy`
+     * (not the unit-scope check) made the ruling.
+     */
+    public function test_non_author_with_create_ticket_gets_the_author_rule_403(): void
+    {
+        $other = $this->makeCommentActor(['create_ticket']);
+        $comment = $this->makeComment(['body' => 'بدنه اصلی']);
+        $base = "/api/tickets/{$this->ticket->id}/comments/{$comment->id}";
+
+        $this->apiPut($base, ['body' => 'دزدی'], $other['token'])
+            ->assertForbidden()
+            ->assertJsonPath('message', 'Cannot edit this comment.');
+
+        $this->apiDelete($base, $other['token'])
+            ->assertForbidden()
+            ->assertJsonPath('message', 'Cannot delete this comment.');
+
+        $this->assertSame('بدنه اصلی', $comment->fresh()->body);
+        $this->assertNotSoftDeleted('ticket_comments', ['id' => $comment->id]);
+    }
+
+    /**
+     * #2246: the OR is not a widening past the old contract — a manage-only
+     * holder (the #1867 scenario, no `create_ticket`) still deletes another
+     * user's comment, and can edit a comment they authored themselves.
+     */
+    public function test_manage_only_holder_keeps_its_delete_and_author_edit_access(): void
+    {
+        $manager = $this->makeCommentActor(['manage_unit_tickets']);
+
+        $theirs = $this->makeComment();
+        $this->apiDelete("/api/tickets/{$this->ticket->id}/comments/{$theirs->id}", $manager['token'])
+            ->assertStatus(200);
+        $this->assertSoftDeleted('ticket_comments', ['id' => $theirs->id]);
+
+        $own = $this->makeComment(['user_id' => $manager['user']->id]);
+        $this->apiPut("/api/tickets/{$this->ticket->id}/comments/{$own->id}", ['body' => 'ویرایش مدیر'], $manager['token'])
+            ->assertStatus(200)
+            ->assertJsonPath('data.body', 'ویرایش مدیر');
+    }
+
+    /**
+     * #2246: opening the route gate must not widen the edit window. An author
+     * with only `create_ticket` still gets the controller's 15-minute 403.
+     */
+    public function test_author_without_manage_after_15min_still_403(): void
+    {
+        $author = $this->makeCommentActor(['create_ticket']);
+        $comment = $this->makeComment(['user_id' => $author['user']->id]);
+        TicketComment::where('id', $comment->id)->update([
+            'created_at' => now()->subMinutes(16),
+        ]);
+
+        $this->apiPut("/api/tickets/{$this->ticket->id}/comments/{$comment->id}", [
+            'body' => 'ویرایش دیرهنگام',
+        ], $author['token'])
+            ->assertForbidden()
+            ->assertJsonPath('message', 'Cannot edit this comment.');
+
+        $this->assertSame('بدنه کامنت', $comment->fresh()->body);
     }
 
     /**
@@ -724,6 +993,12 @@ class TicketCommentApiComprehensiveTest extends TestCase
         $this->assertEquals(2, $data['+1']['count']);
         $this->assertEquals(1, $data['eyes']['count']);
         $this->assertCount(2, $data['+1']['users']);
+
+        // #2144: reaction users carry the same flat display name as every
+        // other actor payload (and still expose the unmasked n_code).
+        $users = collect($data['+1']['users'])->keyBy('n_code');
+        $this->assertFlatActor($users[$this->user->n_code], $this->user->n_code, trim($this->user->person->f_name.' '.$this->user->person->l_name));
+        $this->assertFlatActor($users[$this->otherUser->n_code], $this->otherUser->n_code, trim($this->otherUser->person->f_name.' '.$this->otherUser->person->l_name));
     }
 
     public function test_react_out_of_scope_403(): void
@@ -776,11 +1051,8 @@ class TicketCommentApiComprehensiveTest extends TestCase
     {
         $this->authAsUserA();
 
-        // Issue #863: a mention target must live inside the AUTHOR's
-        // accessible units. This test used to mention `$this->otherUser` — a
-        // user of unit B, out of the author's scope — and asserted a
-        // notification, which pinned the exact defect the issue reports.
-        // It now mentions a second user of the SAME unit.
+        // #2321: a mention target must be a member of a unit covering the
+        // ticket's unit. This user is a direct member of unit A.
         $inScopeUser = $this->makeScopedUser($this->unit->id);
 
         $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [
@@ -789,6 +1061,95 @@ class TicketCommentApiComprehensiveTest extends TestCase
 
         $this->assertDatabaseHas('notifications', [
             'user_id' => $inScopeUser->id,
+        ]);
+    }
+
+    public function test_mention_of_author_scope_hr_user_without_membership_creates_no_notification(): void
+    {
+        $this->authAsUserA();
+
+        $nCode = (string) fake()->unique()->numerify('##########');
+        Person::create([
+            'n_code' => $nCode,
+            'f_name' => 'بدون',
+            'l_name' => 'عضویت',
+            't_id' => $this->lookupIds['tId'],
+            'e_id' => $this->lookupIds['eId'],
+            's_id' => $this->lookupIds['sId'],
+            'r_id' => $this->lookupIds['rId'],
+            'u_id' => $this->unit->id,
+        ]);
+        $hrOnlyUser = User::create(['n_code' => $nCode, 'password' => Hash::make('password')]);
+        $this->assertDatabaseMissing('user_units', ['user_id' => $hrOnlyUser->id]);
+
+        $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [
+            'body' => 'سلام @'.$hrOnlyUser->n_code,
+        ], $this->authToken)->assertStatus(201);
+
+        $this->assertSame(
+            0,
+            Notification::query()->where('type', 'mention')->count(),
+            'A user whose HR unit is in the author scope but has no membership must not be notified.',
+        );
+    }
+
+    public function test_mention_of_ticket_unit_member_with_out_of_scope_hr_unit_notifies(): void
+    {
+        $this->authAsUserA();
+
+        $nCode = (string) fake()->unique()->numerify('##########');
+        Person::create([
+            'n_code' => $nCode,
+            'f_name' => 'عضو',
+            'l_name' => 'واحد تیکت',
+            't_id' => $this->lookupIds['tId'],
+            'e_id' => $this->lookupIds['eId'],
+            's_id' => $this->lookupIds['sId'],
+            'r_id' => $this->lookupIds['rId'],
+            'u_id' => $this->otherUnit->id,
+        ]);
+        $member = User::create(['n_code' => $nCode, 'password' => Hash::make('password')]);
+        $member->units()->attach($this->unit->id, ['role' => 'staff', 'is_primary' => true]);
+
+        $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [
+            'body' => 'سلام @'.$member->n_code,
+        ], $this->authToken)->assertStatus(201);
+
+        $this->assertDatabaseHas('notifications', [
+            'user_id' => $member->id,
+            'type' => 'mention',
+        ]);
+    }
+
+    public function test_mention_of_covering_parent_unit_member_notifies(): void
+    {
+        $this->authAsUserA();
+
+        $parent = Unit::create(['name' => 'Parent Unit']);
+        $parent->update(['is_active' => true]);
+        $this->unit->update(['parent_id' => $parent->id, 'is_active' => true]);
+
+        $nCode = (string) fake()->unique()->numerify('##########');
+        Person::create([
+            'n_code' => $nCode,
+            'f_name' => 'عضو',
+            'l_name' => 'واحد والد',
+            't_id' => $this->lookupIds['tId'],
+            'e_id' => $this->lookupIds['eId'],
+            's_id' => $this->lookupIds['sId'],
+            'r_id' => $this->lookupIds['rId'],
+            'u_id' => $this->otherUnit->id,
+        ]);
+        $parentMember = User::create(['n_code' => $nCode, 'password' => Hash::make('password')]);
+        $parentMember->units()->attach($parent->id, ['role' => 'staff', 'is_primary' => true]);
+
+        $this->apiPost("/api/tickets/{$this->ticket->id}/comments", [
+            'body' => 'سلام @'.$parentMember->n_code,
+        ], $this->authToken)->assertStatus(201);
+
+        $this->assertDatabaseHas('notifications', [
+            'user_id' => $parentMember->id,
+            'type' => 'mention',
         ]);
     }
 
@@ -826,9 +1187,10 @@ class TicketCommentApiComprehensiveTest extends TestCase
     }
 
     /**
-     * A handle belonging to a user OUTSIDE the author's accessible units must
-     * not produce a notification — even though the same n_code resolves to a
-     * real account and even though that account holds `create_ticket`.
+     * A handle belonging to a user whose membership does not cover the ticket's
+     * unit must not produce a notification — even though the same n_code
+     * resolves to a real account and even though that account holds
+     * `create_ticket`.
      */
     public function test_mention_of_out_of_scope_user_creates_no_notification(): void
     {
@@ -994,5 +1356,19 @@ class TicketCommentApiComprehensiveTest extends TestCase
         $userC->units()->attach($this->unit->id, ['role' => 'staff', 'is_primary' => true]);
 
         return $this->createApiToken($userC, ['tickets:read', 'tickets:write']);
+    }
+
+    /**
+     * Read the value of one query-string key from a pagination URL.
+     */
+    private function queryValue(?string $url, string $key): ?string
+    {
+        if ($url === null) {
+            return null;
+        }
+
+        parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
+
+        return isset($query[$key]) ? (string) $query[$key] : null;
     }
 }

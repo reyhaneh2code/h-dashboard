@@ -22,15 +22,26 @@ use Livewire\WithPagination;
 new class extends Component
 {
     use \App\Traits\TicketsInboxFlow;
+
     // Fully qualified: a top-of-file import would shift the anonymous class's
     // identity line and break every line-keyed PHPStan-baseline entry for it.
     // The top `JalaliDateRange` import is now unused (this trait owns the date
     // parse) but stays in place so the identity line keeps its beta position.
     use \App\Traits\TicketsQueryScopes;
     use PersianNormalizer;
-
     use WithFileUploads;
     use WithPagination;
+
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route gate
+     * (`role_or_permission:view_assigned_tickets`) does not run on
+     * `/livewire/update`. `boot()` re-authorizes on mount AND hydrate, before
+     * every public method and render.
+     */
+    public function boot(): void
+    {
+        $this->authorize('view_assigned_tickets');
+    }
 
     #[Url]
     public string $search = '';
@@ -57,6 +68,14 @@ new class extends Component
 
     #[Url]
     public string $statusFilter = 'pending';
+
+    /**
+     * #2337: global search links a ticket result with `?highlight={id}`. The
+     * mount opens that ticket's detail modal when it is in the viewer's unit
+     * scope; `showTicket()` remains the access gate.
+     */
+    #[Url]
+    public ?int $highlight = null;
 
     // Bulk Actions
     public array $selectedTickets = [];
@@ -88,6 +107,14 @@ new class extends Component
     public function mount(): void
     {
         $this->loadData();
+
+        if ($this->highlight) {
+            $this->showTicket($this->highlight);
+
+            if ($this->showModal) {
+                $this->statusFilter = 'all';
+            }
+        }
     }
 
     public function loadData(): void
@@ -422,11 +449,12 @@ new class extends Component
         ]);
 
         $destinationId = $this->bulkAction === 'forward' ? (int) $this->bulkTargetUnitId : null;
-        // #818: the client-supplied `bulkTargetUnitName` is display state only;
-        // the name written to audit/notification text is re-read from the DB.
-        $destinationName = $destinationId
-            ? (string) Unit::query()->whereKey($destinationId)->value('name')
-            : '';
+        // #818: the client-supplied `bulkTargetUnitName` is display state only.
+        // #2307: the destination's name is no longer preloaded here either —
+        // the adapter's `bulkTargetUnitId` validation ran BEFORE the
+        // transaction, so the lock, the eligibility re-check and the name all
+        // move inside it and the refusal is captured by reference.
+        $destinationRefusal = null;
 
         $now = now();
         $userId = auth()->id();
@@ -443,7 +471,7 @@ new class extends Component
         // bulk. `lockForUpdate()` closes the check-then-act window a
         // concurrent single-ticket transition would otherwise open between
         // resolution and the set-based UPDATE.
-        [$ticketIds, $skippedCount] = DB::transaction(function () use ($accessibleIds, $now, $userId, $bulkNote, $destinationId, $destinationName) {
+        [$ticketIds, $skippedCount] = DB::transaction(function () use ($accessibleIds, $now, $userId, $bulkNote, $destinationId, &$destinationRefusal) {
             // ۱. یک کوئری برای همه تیکت‌ها - فیلتر تیکت‌های پایانی (completed/rejected/آرشیوشده) + محدوده سازمانی
             //
             // #1040: «انتخاب همه» is NOT the whole accessible pool any more —
@@ -464,8 +492,40 @@ new class extends Component
                 ->whereNotIn('status', ['completed', 'rejected'])
                 ->whereNull('archived_at')
                 ->whereIn('unit_id', $accessibleIds)
+                // #2344 (F9): deterministic lock order — overlapping bulks
+                // must not acquire the same ticket rows in planner order.
+                ->orderBy('id')
                 ->lockForUpdate()
                 ->get(['id', 'status', 'current_assignee_id']);
+
+            // #2307 (audit #2266 F-12): the destination was validated before
+            // this transaction. Lock its row — the same lock
+            // `TicketTransitionService::forward()` takes for a single ticket,
+            // after the ticket lock — and re-apply the shared
+            // `TicketTargetUnit` predicate, so a concurrent
+            // `toggleTicketCapability`/deactivation cannot commit between the
+            // check and the move. The name written to the activity rows and the
+            // notification is read from THIS locked row. Nothing has been
+            // written yet, so the early return commits no change.
+            $destinationName = '';
+
+            if ($this->bulkAction === 'forward') {
+                $destinationUnit = \App\Services\TicketTransitionService::lockTargetUnit((int) $destinationId);
+
+                if ($destinationUnit === null) {
+                    $destinationRefusal = TicketTargetUnit::MISSING_REFUSAL;
+
+                    return [collect(), 0];
+                }
+
+                if (! TicketTargetUnit::isEligible($destinationUnit)) {
+                    $destinationRefusal = TicketTargetUnit::INELIGIBLE_REFUSAL;
+
+                    return [collect(), 0];
+                }
+
+                $destinationName = (string) $destinationUnit->name;
+            }
 
             // #1686: bulk `complete` mirrors the single-ticket completion rule —
             // `TicketsInboxFlow::submitAction()` (:655-672) requires the LOCKED
@@ -640,6 +700,14 @@ new class extends Component
             return [$ticketIds, $skippedCount];
         });
 
+        // #2307: the destination failed the in-transaction re-check; the
+        // transaction wrote nothing and the operator picks another unit.
+        if ($destinationRefusal !== null) {
+            $this->dispatch('swal', ['title' => $destinationRefusal, 'icon' => 'error']);
+
+            return;
+        }
+
         if ($ticketIds->isEmpty()) {
             $this->dispatch('swal', [
                 'title' => $skippedCount > 0
@@ -791,9 +859,8 @@ new class extends Component
             @scope('cell_priority', $ticket)
             @php
             $pClasses = ['urgent' => 'badge-error', 'normal' => 'badge-info', 'low' => 'badge-ghost'];
-            $pLabels = ['urgent' => 'فوری', 'normal' => 'معمولی', 'low' => 'کم‌اهمیت'];
             @endphp
-            <x-badge :value="$pLabels[$ticket->priority] ?? '---'" class="{{ $pClasses[$ticket->priority] ?? 'badge-ghost' }}" rounded />
+            <x-badge :value="$ticket->priority_name" class="{{ $pClasses[$ticket->priority] ?? 'badge-ghost' }}" rounded />
             @endscope
 
             @scope('cell_status_name', $ticket)

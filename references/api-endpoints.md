@@ -15,11 +15,13 @@ Scheduled tasks are registered in `bootstrap/app.php` via `->withSchedule(...)` 
 | `data:archive` | weekly (Mon 04:00), `->withoutOverlapping(120)` + in-command lock | `ArchiveOldRecords` | Moves old `activity_logs` (>12 months) into `activity_log_archives` |
 | `activity:prune-null-actor` | weekly (Tue 04:00), `->withoutOverlapping(120)` | `PruneNullActorActivityLogs` | Deletes only `user_id IS NULL` `activity_logs` rows older than 90 days (#1809) |
 | `backup:prune-archives` | daily 05:00, `->withoutOverlapping(60)` | `PruneBackupArchives` | Removes backup archives left behind by a killed worker (#1692) |
-| `backup:create` | daily 02:00, `->withoutOverlapping(120)` + in-command lock | `CreateBackup` | Writes one full scheduled archive to `storage/app/private/backup/scheduled/`, keeps the newest 14, records the attempt in `backup_runs`, and notifies admins after two consecutive failures (#2056) |
+| `backup:create` | daily 02:00, `->withoutOverlapping(120)` + in-command lock | `CreateBackup` | Writes one full scheduled archive to `storage/app/private/backup/scheduled/` (37 tables + attachment files), copies to the configured off-host disk, keeps the newest 14, records the attempt in `backup_runs`, and notifies admins after two consecutive failures (#2056, #2270) |
 | `imports:prune-sheets` | daily 05:15, `->withoutOverlapping(60)` | `PruneImportSheets` | Removes failed import sheets older than `--days=7` (#1759) |
 | `sanctum:prune-expired` | daily 05:30, `->withoutOverlapping(60)` | `Laravel\Sanctum\Console\Commands\PruneExpired` | Deletes tokens the guard already rejects: `expires_at` more than 24h past, or `created_at` more than `expiration + 24h` (48h with the default 1440-minute lifetime) (#1820) |
+| `queue:prune-failed --hours=168` | daily 05:45, `->withoutOverlapping(60)` | `Illuminate\Queue\Console\PruneFailedJobsCommand` | Deletes `failed_jobs` rows older than 7 days (168h) so job payloads and exception text do not accumulate forever (#2348) |
 | `reports:generate-daily` | daily 06:00 | `GenerateDailyReports` | Builds `daily_reports` rows per unit, org-wide (no actor at 06:00 — see #836) |
 | `SyncZabbixJob` (**queued job**, not a command) | every 5 min | `App\Jobs\SyncZabbixJob` | Pulls Zabbix interface traffic, caches `zabbix_traffic_data` for 5 min |
+| `ops:check` | every 5 min, `->withoutOverlapping(5)` | `OpsCheck` | Evaluates `config/monitoring.php` thresholds, logs + notifies admins, writes `scheduler_heartbeats` (#2333) |
 
 > `zabbix:sync` (`SyncZabbix`) still exists as a **manual** command but is **no longer scheduled** (plan 018, 2026-09-24): the schedule dispatches `SyncZabbixJob` with `->withoutOverlapping()`, so a slow Zabbix API can never block the scheduler. The job has `timeout = 30`, `tries = 2`, a `failed()` logger for queue-level failures, records a failure row when a fetch returns a failed result as well as when item IDs are unset, and skips itself when `services.zabbix.out_item_id`/`in_item_id` are unset. A **manual** run now has the same effect as the job (#1935): it writes the shared `zabbix_traffic_data` cache entry for `SyncZabbixJob::CACHE_TTL_MINUTES` (5 min) and records a `zabbix_sync_logs` row on all four paths (unconfigured, out failure, in failure, success), so the dashboard banner reflects a manual sync too.
 
@@ -28,9 +30,9 @@ Scheduled tasks are registered in `bootstrap/app.php` via `->withSchedule(...)` 
 - `maintenance:generate-due` — reads `maintenance_schedules` where `next_due_at <= now()` (or null), creates a `Ticket` (`ticket_code = 'T-'.Str::random(8)`, `status = 'created'`) on the schedule's `unit_id`, then advances `last_generated_at` and `next_due_at` by the schedule frequency.
 - `data:archive` — chunks `activity_logs` older than `--months=12` (default), copies them to `activity_log_archives` (preserving `original_created_at`/`original_updated_at`) and deletes the originals. Supports `--dry-run`. Since #1305 it holds `Cache::lock('command:data:archive', 6h)` for the whole run: the schedule's `withoutOverlapping(120)` is only read on the `Schedule::run()` path, so a manual run would otherwise race a scheduled one and archive the same rows twice. A run that cannot take the lock warns, logs, and exits 0. Emergency manual runs release it with `Cache::lock('command:data:archive', 1)->forceRelease()` — there is deliberately no `--force` flag. Since #1696 `--months` must be an integer in `1..1200`; an invalid value (including a bare `--months`, which Symfony parses as `null`) exits 1 with a usage error **before** the lock is taken and before any query.
 - `reports:generate-daily` — iterates `AccessService::allUnitIds()` (or `--unit=N`) and upserts a `daily_reports` row for today with open-ticket/open-todo counts. Supports `--dry-run`. **Org-wide by default, not actor-scoped** (#836): the 06:00 schedule runs with no authenticated user, so `accessibleUnitIds()` would be `[]` and the command would write nothing. `--unit=N` scopes a manual single-unit run.
-- `backup:create` — writes one full archive into `storage/app/private/backup/scheduled/` via `BackupService::exportAll($directory)`, then keeps the newest 14 (`BackupService::SCHEDULED_RETENTION`). Holds `Cache::lock('command:backup:create', 6h)` for the whole run so a manual run cannot race the scheduled one (a run that cannot take the lock warns, logs, and exits 0). Every attempt writes a `backup_runs` row; the second consecutive failure notifies admins once per streak via `NotificationService::send` with a dedupe key built from the streak's first failure id. Supports `--dry-run`. The 05:00 leftover sweep globs the manual directory non-recursively, so it cannot delete these archives and scheduled retention cannot delete manual ones. Retention counts only complete, readable archives (exact name shape + `ZipArchive::CHECKCONS`); staged `*.part` files are excluded from the count and swept separately once older than `LEFTOVER_GRACE_HOURS` (6h, the lock's TTL). Since #2110 the backup page derives a read-only bookkeeping warning from the same directory (`BackupService::latestScheduledArchive()` / `scheduledArchiveCount()`): a complete archive older than the 15-minute grace that is newer than the newest `backup_runs` row means the success row was lost, and more than 14 complete archives means the prune fell behind — both are log-only failures since #2082. `recordSuccess()` also calls `report($e)` (no-op without `SENTRY_LARAVEL_DSN`).
+- `backup:create` — writes one full archive into `storage/app/private/backup/scheduled/` via `BackupService::exportAll($directory)`, then keeps the newest 14 (`BackupService::SCHEDULED_RETENTION`). Holds `Cache::lock('command:backup:create', 6h)` for the whole run so a manual run cannot race the scheduled one (a run that cannot take the lock warns, logs, and exits 0). Every attempt writes a `backup_runs` row; the second consecutive failure notifies admins once per streak via `NotificationService::send` with a dedupe key built from the streak's first failure id. Supports `--dry-run`. The 05:00 leftover sweep globs the manual directory non-recursively, so it cannot delete these archives and scheduled retention cannot delete manual ones. Retention counts only complete, readable archives (exact name shape + `ZipArchive::CHECKCONS`); staged `*.part` files are excluded from the count and swept separately once older than `LEFTOVER_GRACE_HOURS` (6h, the lock's TTL). Since #2110 the backup page derives a read-only bookkeeping warning from the same directory (`BackupService::latestScheduledArchive()` / `scheduledArchiveCount()`): a complete archive older than the 15-minute grace that is newer than the newest `backup_runs` row means the success row was lost, and more than 14 complete archives means the prune fell behind — both are log-only failures since #2082. `recordSuccess()` also calls `report($e)` (no-op without `SENTRY_LARAVEL_DSN`). Since #2270 a full archive carries all 37 registered tables (32 business + 5 Spatie authorization tables) and attachment bytes under `files/`, and every completed export is copied automatically to `backup.offhost.disk`/`backup.offhost.path` (`BACKUP_OFFHOST_DISK`/`BACKUP_OFFHOST_PATH`, empty disk = local only; credentials live in the disk's own env vars); a failed off-host copy throws so `backup:create` records a failure.
 
-> All app-owned scheduled commands except `cache:prune-stale` accept `--dry-run` (plus `--unit` for reports) so CI/ops can preview without side effects; `sanctum:prune-expired` is Sanctum's command and takes `--hours` (default 24).
+> All app-owned scheduled commands except `cache:prune-stale` and `ops:check` accept `--dry-run` (plus `--unit` for reports) so CI/ops can preview without side effects; `sanctum:prune-expired` is Sanctum's command and `queue:prune-failed` is Laravel's, both taking `--hours` (default 24; the schedule pins 168 for failed jobs).
 
 The old `zabbix:sync` schedule entry used `->withoutOverlapping()` + `->runInBackground()` to avoid blocking the scheduler; today the equivalent protection is dispatching `SyncZabbixJob` (queued) instead of running the command inline. **Do not add `->timeout(N)` to any schedule entry** — that method does not exist on the installed Laravel version and throws `BadMethodCallException` (was attempted and reverted; the per-request HTTP timeout lives in `ZabbixService::request()` via `->timeout(10)` instead).
 
@@ -40,26 +42,29 @@ Other commands: `NormalizePersianText` (one-off Persian normalization), plus the
 
 ## API Reference
 
-All `/api/*` routes require `auth:sanctum` (Bearer token) **and a token ability** (issue #690) and filter by the user's organizational scope — **except three intentional exemptions**: `POST /api/login` is public (it mints the token; no `auth:sanctum`, no ability), and `GET /api/user` plus `POST /api/logout` require `auth:sanctum` but **no ability** because they are self-scoped (logout by #1071, following the pre-existing `/api/user` precedent). Token route: `POST /api/login` (`n_code` + `password`, throttled). Session route: `POST /api/logout` returns `204`, requires `auth:sanctum` but **no ability** (like `/api/user` — a self-scoped action, #1071), and revokes **only the caller's current token** — other devices stay signed in, and reusing the revoked token is `401`.
+The machine-readable contract for every route below is the committed OpenAPI 3.1 document at **`docs/api/openapi.json`** (generated by Scramble; see `docs/agents/api-contract.md`). It is the source of truth for clients — if this prose and the spec disagree, the spec wins.
 
-**Abilities:** read groups use `ability:*` (Sanctum: ANY of the listed abilities), write groups use `abilities:*` (ALL) — `units:read|write`, `traffic:read`, `hardware:read|write`, `tickets:read|write`, `reports:read`, `persons:read|write`, `todos:read|todos:write`, `hr:read`, `notifications:read`, `notifications:write`, `gis:read`. Several write groups *also* require a Spatie `role_or_permission` (`organization`, `manage_hardware`, `manage_personnel`, `calendar`, `view_hr_dashboard`, `map`) — both must pass. The full per-route table lives in **`docs/agents/api-auth.md` → "API Token Abilities"**; tokens are scoped and revoked on password change (#678), and API tests mint real Bearer tokens (`tests/Feature/ApiAbilityTest.php`).
+All `/api/*` routes require `auth:sanctum` (Bearer token) **and a token ability** (issue #690) and filter by the user's organizational scope — **except five intentional exemptions**: `POST /api/login` is public (it mints the token; no `auth:sanctum`, no ability), and `GET /api/user`, `GET /api/me`, `POST /api/logout` plus `POST /api/token/refresh` require `auth:sanctum` but **no ability** because they are self-scoped (logout by #1071, following the pre-existing `/api/user` precedent; `/me` by #2137; refresh by #2138). Token route: `POST /api/login` (`n_code` + `password`, throttled 5/min per account **and** per IP — separate from the 60/min authenticated-API budget in `docs/agents/api-auth.md`) returns `token`, `abilities` (additive, for mobile module gating), `expires_at` (ISO-8601 UTC) and `expires_in` (seconds; both `null` when `SANCTUM_TOKEN_EXPIRATION=0`). Capabilities route: `GET /api/me` returns `{id, name, n_code, abilities, units[]}` — `abilities` mirrors the current token (rebuilt from `getApiTokenAbilities()` for a session-cookie `TransientToken`), `n_code` is masked by the same `User::maskedNCode()` helper on **both `/api/user` and `/api/me`** (first 3 + last 2 visible, middle replaced with `*`; codes of 5 characters or fewer fully masked), and `units` lists every `user_units` row with `id`/`name`/`role`/`is_primary`. Session route: `POST /api/logout` returns `204`, requires `auth:sanctum` but **no ability** (like `/api/user` — a self-scoped action, #1071), and closes **only the caller's current session**: a Bearer request soft-revokes the caller's current token family — other devices stay signed in, and reusing the revoked token is `401`; a web-session cookie request (`statefulApi()`) closes the web session (activity log, display-name cache, web guard logout, `invalidate()` + `regenerateToken()`, `Clear-Site-Data: "cache"`) so the same session cookie is `401` afterwards, while the user's Bearer tokens stay live (#2448). Refresh route: `POST /api/token/refresh` (#2138) rotates **only** the caller's current token — mint new (abilities rebuilt from `getApiTokenAbilities()`), inherit the old row's `family_id`, then soft-revoke the old row (`rotated_at` + `revoked_at`) in one transaction — and is allowed only in the last 60 minutes of the token's 24h life (earlier → `400`; expired/revoked → `401`; no expiry configured → `400`). Rotation locks the caller's row (`SELECT … FOR UPDATE`) and re-checks it before minting, so a concurrent refresh of the same token loses with a plain `401` and the live count never grows (#2168); it logs `api.token.rotated` (old token id + user id) after commit. Presenting a rotated row again is reuse (#2176): the guard revokes every active token in that one family, returns the generic `401 {"message":"Unauthenticated."}` and logs one family-scoped `api.token.reuse_detected` (token id, user id, family id, timestamp only) — there is no grace window, and other login families stay valid. It returns the same `token`/`expires_at`/`expires_in` shape as login.
+
+**Abilities:** read groups use `ability:*` (Sanctum: ANY of the listed abilities), write groups use `abilities:*` (ALL) — `units:read|write`, `traffic:read`, `hardware:read|write`, `tickets:read|write`, `reports:read`, `persons:read|write`, `todos:read|todos:write`, `hr:read`, `notifications:read`, `notifications:write`, `gis:read`. Several write groups *also* require a Spatie `role_or_permission` (`organization`, `manage_hardware`, `manage_personnel`, `calendar`, `view_hr_dashboard`, `map`) — both must pass. Hardware writes are nested inside the hardware read group, so they need **both** `hardware:read` and `hardware:write` (nested middleware is AND). The full per-route table lives in **`docs/agents/api-auth.md` → "API Token Abilities"**; tokens are scoped and revoked on password change (#678), and API tests mint real Bearer tokens (`tests/Feature/ApiAbilityTest.php`).
 
 ### Hardware CRUD (`/api/hardware`)
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `/api/hardware` | List with filters: `search`, `type`, `os`, `cpu`, `ram`, `hdd`, `shutdown`, `net_type`, `mark`, `person`, `unit`, `semat` |
+| GET | `/api/hardware` | Paginated list with filters: `search`, `type`, `os`, `cpu`, `ram`, `hdd`, `shutdown`, `net_type`, `mark`, `person`, `unit`, `semat`; `?per_page=` 1–100, default **10** |
 | POST | `/api/hardware` | Create (requires `n_code`, `pc_name`) |
 | GET | `/api/hardware/stats` | Aggregate stats (total, by type, shutdown count) — cached 10 min per org scope, invalidated on hardware writes |
-| GET | `/api/hardware/{id}` | Show details |
-| PUT/PATCH | `/api/hardware/{id}` | Update (partial updates allowed — only sends changed fields) |
-| DELETE | `/api/hardware/{id}` | Delete |
+| GET | `/api/hardware/{hardware}` | Show details |
+| PUT/PATCH | `/api/hardware/{hardware}` | Update (partial updates allowed — only sends changed fields) |
+| DELETE | `/api/hardware/{hardware}` | Delete |
 | POST | `/api/hardware/bulk-mark` | `{ids: [...], mark: true/false}` — at most 500 ids; more → 422 (#1778) |
 | POST | `/api/hardware/bulk-delete` | `{ids: [...]}` — at most 500 ids; more → 422 (#1778) |
-| GET | `/api/hardware/{hardware}/audits` | Paginated audit trail — filters: `field`, `user_id`, `date_from`, `date_to`, `action`, `source`, `per_page` (max 50) |
+| GET | `/api/hardware/{hardware}/audits` | Paginated audit trail — filters: `field`, `user_id`, `date_from`, `date_to`, `action`, `source`; `per_page` 1–50, default 20 |
 | GET | `/api/hardware/{hardware}/audits/export` | Export audit trail as Excel/CSV (compliance report, Jalali dates, **without operator IP/user-agent**) |
 | GET | `/api/hardware/{hardware}/audits/{audit}` | Single audit record with full field diff + Persian labels |
 | POST | `/api/hardware/{hardware}/audits/{audit}/rollback` | `{field: ...}` — restore a field to its previous value; creates a new `rollback` audit entry |
+| POST | `/api/hardware/audits/{audit}/restore-record` | Recreate a hard-deleted hardware row from its `created` audit (`hardware:read` **and** `hardware:write` + `manage_hardware`; no body) |
 
 ### Hardware Audit Trail (`/api/hardware/{hardware}/audits`)
 
@@ -78,7 +83,7 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 **Source tracking:** `web`, `api` (Sanctum/mobile), `import` (Excel import), `bulk` (bulk operations). Auto-detected by `HardwareAuditObserver`.
 
 **Query Parameters (index):**
-- `per_page` (max 50), `page`
+- `per_page` (1–50, default 20), `page`
 - `field` (filter by changed field), `user_id`, `date_from`, `date_to`
 - `date_from` / `date_to` are ISO/Gregorian dates (`Y-m-d`, or any value the `date` rule accepts). `date_to` is **day-granular**: `date_to=2026-02-08` includes the whole of 8 Feb — its upper bound is the start of 9 Feb, not that day's midnight (#2054).
 - `action` (created/updated/deleted/bulk_mark/bulk_delete/rollback), `source` (web/api/import/bulk)
@@ -86,6 +91,12 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 **Response:** Paginated audits with user info (n_code, name), source, ISO + Jalali timestamps, and field-level changes.
 
 **Privacy (#1925):** Operator `ip_address`/`user_agent` are never returned by any `/api/*` endpoint. They remain visible only in the hardware audit modal on the web (`manage_hardware`) and the activity-log page (`manage_users`).
+
+**Record restore (issue #888, #1698):** `POST /api/hardware/audits/{audit}/restore-record` is the record-level counterpart to per-field `rollback`. It takes **no request body** and requires **both** `hardware:read` and `hardware:write` plus `manage_hardware` (the write routes sit inside the hardware read group). Only a `created` audit can be restored, and only while the hardware row is still absent:
+
+- **200** `{"success": true, "message": "سخت‌افزار با موفقیت بازگردانده شد.", "data": {"hardware_id": n}}` — the row is recreated with its original id, the Postgres sequence is advanced past it, and one `rollback` audit records the restore.
+- **422** when the audit is not `created`, the hardware still exists (`use rollback instead`), the audit has no snapshot, or the row was restored concurrently.
+- **403** when the audit's unit cannot be resolved or is outside the caller's scope (fail-closed); **404** for a missing or non-numeric audit id.
 
 **Scope:** Respects organizational scope — users only see audits for hardware in their accessible units (403 otherwise).
 
@@ -95,11 +106,11 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `/api/units` | List all units (tree structure with `parent_id`) |
+| GET | `/api/units` | Paginated flat list of accessible units (each row carries `parent_id`; no nested tree); `?per_page=` 1–100, default 15 |
 | POST | `/api/units` | Create unit |
-| GET | `/api/units/{unit}` | Show unit with children |
+| GET | `/api/units/{unit}` | Show one unit with its unit type, region and direct parent |
 | PUT | `/api/units/{unit}` | Update |
-| DELETE | `/api/units/{unit}` | Delete (cascades if children exist) |
+| DELETE | `/api/units/{unit}` | Delete; **422** `{message, blockers}` when the unit has children or any dependent row (`UnitDeletionService` is shared with the web page) |
 
 ### Units Export (`/units/export`, issue #701)
 
@@ -149,36 +160,52 @@ Unified field-level audit trail (merged with the old `/history` system; `hardwar
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `/api/tickets` | List with filters: `status`, `priority`, `unit_id`, `assignee_id` |
-| POST | `/api/tickets` | Create ticket. The target unit must be both `is_active` and `can_receive_tickets`; otherwise **422** with `errors.unit_id`. Clients should key on `errors.unit_id`, not on the message text. `PUT` never retargets `unit_id`. |
+| GET | `/api/tickets` | List with filters: `status`, `priority`, `search`, `unit_id`, `assigned_to_me` |
+| GET | `/api/tickets/meta` | Priority and status vocabularies as `{value, label}` pairs (`Ticket::PRIORITY_LABELS` / `Ticket::STATUS_LABELS`). In the write group, `permission:create_ticket` (#2139). |
+| GET | `/api/tickets/target-units` | Destination picker: units with `can_receive_tickets && is_active`, minus the caller's own unit (`person.u_id`), as `{id, name}`. Eligibility only — cross-unit referral is intentional (#818). `permission:create_ticket` (#2139). |
+| POST | `/api/tickets` | Create ticket. The target unit must be both `is_active` and `can_receive_tickets`; otherwise **422** with `errors.unit_id`. The caller's own unit is rejected like the web picker; any other eligible unit is accepted even outside the caller's scope (#2139). Clients should key on `errors.unit_id`, not on the message text. `PUT` never retargets `unit_id`. Accepts optional `files[]` (same `jpg,jpeg,png,pdf,zip,rar` allowlist, 5MB each, at most 5) — files are attached to the ticket's `created` activity (#2140). |
 | GET | `/api/tickets/{ticket}` | Show details. `activities` is capped at the newest 50 rows (the web modal's #1176 cap); older rows are not returned. |
 | PUT | `/api/tickets/{ticket}` | Update subject/content/priority/deadline. **422** if the ticket is closed (`completed`/`rejected`/archived). |
 | DELETE | `/api/tickets/{ticket}` | Delete. **422** if the ticket is closed (`completed`/`rejected`/archived) — `Closed tickets cannot be deleted.`; **422** `Ticket no longer exists.` if the row vanished between binding and the lock. A successful delete writes a `deleted` row to `activity_logs` (subject = the ticket) before the row, its comments and its attachments go away. |
-| POST | `/api/tickets/{ticket}/assign` | Assign to user |
+| POST | `/api/tickets/{ticket}/attachments` | Multipart `file` upload. **201** with the `AttachmentResource` payload (`url` is the authenticated download route). **422** for a closed ticket (`Closed tickets cannot be edited.`), a sixth attachment (`max 5 per ticket`), or an invalid type/size. Every upload writes its own `attachment_added` TaskActivity (#2140). |
+| GET | `/api/tickets/{ticket}/attachments/{attachment}` | Stream one attachment (`ability:tickets:read` + `view_assigned_tickets\|view_all_tickets`). The attachment must belong to the ticket and pass the download-time unit-scope check — both failures are **404** (never 403). `jpg`/`jpeg`/`png`/`pdf` are served inline, everything else as an attachment download; `Content-Type` comes from the stored bytes and `Content-Disposition` uses the normalised filename. Headers: `Cache-Control: private, no-store, max-age=0`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`. A missing row or missing file is **404**. |
+| GET | `/api/tickets/{ticket}/assignees` | Assignable users in the caller's scope, `user_units`-only (#1830), as `{id, name}` from `persons.f_name/l_name`. `permission:manage_unit_tickets` (#2139). |
+| POST | `/api/tickets/{ticket}/assign` | Assign to user (assignee must hold a `user_units` row in the caller's scope) |
 | POST | `/api/tickets/{ticket}/accept` | Accept assigned ticket |
 | POST | `/api/tickets/{ticket}/complete` | Mark complete |
+| POST | `/api/tickets/{ticket}/reject` | Reject an open ticket (`created`/`forwarded`/`accepted`, not archived). Optional `reason` (string, max 500) is recorded in the activity. **422** for a closed/vanished ticket (`Only open tickets can be rejected.` / `Ticket no longer exists.`); **403** when the ticket's source unit is outside the caller's scope. |
+| POST | `/api/tickets/{ticket}/forward` | Forward the ticket to another unit. `unit_id` required and must be an eligible destination (`is_active` + `can_receive_tickets`, same `TicketTargetUnit` rule as the web inbox; its Persian validation message is under `errors.unit_id`); optional `note` (string, max 500). **422** for a closed/vanished ticket (`Closed tickets cannot be forwarded.` / `Ticket no longer exists.`); **403** when the source unit is outside the caller's scope. The destination unit is notified; no creator notification and no `activity_logs` row. |
+
+- **Actor payload (#2144):** every `user` / `assignee` object — list, details, `activities[].user`, and the `store`/`update`/`assign`/`accept`/`complete` responses — is `{id, n_code, name, is_active}`. `name` is the flat display name resolved session-free through `ActorLabel::name()` (never the session-cached `User::name` accessor); it is `null` when the account has no person record. Soft-deleted accounts are eager-loaded with `ActorLabel::eagerLoadActor()` and keep their real `name` with `is_active: false`. `n_code` stays unmasked (the `@n_code` mention syntax keys on it; masking is a separate PII decision). No nested `person` object is returned (#1689).
+
+List filters (#2145; the old row above claimed `assignee_id`, which never existed):
+
+- `search` (max 100 chars) reuses the web inbox's folded search over `subject` and `ticket_code` — `TicketsQueryScopes::applyTicketSearch()`, so Persian yeh/kaf, alef variants, ZWNJ and Persian digits match their canonical spelling, and `%`, `_`, `\` are literals. `content` is **not** searched. Matching is case-sensitive like the web search, so a lowercase `t-…` does not find a stored `T-…`. `search[]=x`, a non-string value or >100 chars is a **422**.
+- `unit_id` is a raw filter on the same fail-closed scope as the list: an id outside the caller's accessible units returns an **empty page**, not a 403.
+- `assigned_to_me` is validated as a boolean (`1`/`0`); `0` disables it, an invalid value is a **422**.
 
 ### Ticket Comments (`/api/tickets/{ticket}/comments`)
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `.../comments` | List root comments (`?threaded=true` includes children, paginated) |
-| POST | `.../comments` | Create comment (`body` required, `parent_id` for replies, max depth 3) |
-| GET | `.../comments/{comment}` | Show comment with children + reactions |
-| PUT/PATCH | `.../comments/{comment}` | Update (author only, within 15 min) |
-| DELETE | `.../comments/{comment}` | Soft delete (author or admin/`manage_unit_tickets`); replies are soft-deleted with the parent |
-| POST | `.../comments/{comment}/react` | Add reaction (`+1,-1,heart,tada,rocket,eyes`; idempotent) |
-| DELETE | `.../comments/{comment}/react` | Remove reaction |
-| GET | `.../comments/{comment}/reactions` | List reactions grouped with counts + users |
+| GET | `/api/tickets/{ticket}/comments` | List root comments (`?threaded=true` includes children, paginated) |
+| POST | `/api/tickets/{ticket}/comments` | Create comment (`body` required, `parent_id` for replies, max depth 3) |
+| GET | `/api/tickets/{ticket}/comments/{comment}` | Show comment with children + reactions |
+| PUT/PATCH | `/api/tickets/{ticket}/comments/{comment}` | Update (author only, within 15 min) |
+| DELETE | `/api/tickets/{ticket}/comments/{comment}` | Soft delete (author or admin/`manage_unit_tickets`); replies are soft-deleted with the parent |
+| POST | `/api/tickets/{ticket}/comments/{comment}/react` | Add reaction (`+1,-1,heart,tada,rocket,eyes`; idempotent) |
+| DELETE | `/api/tickets/{ticket}/comments/{comment}/react` | Remove reaction |
+| GET | `/api/tickets/{ticket}/comments/{comment}/reactions` | List reactions grouped with counts + users |
 
 Web UI: `TicketComments` Livewire modal on the tickets inbox page (add/reply/edit/delete/reactions).
+**Actor payload (#2144):** the root author, every reply author, and `reactions[].users` all use the same flat `{id, n_code, name, is_active}` shape as the ticket actor payload above. Root and replies are resolved by the same `ActorLabel::eagerLoadActor()` eager load.
 **Gotchas:** notifications use `NotificationService::send()` (static; NOT `create()`) and `route('tickets.inbox')` — `tickets.show` does not exist.
 
 ### Todo CRUD (`/api/todos`)
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `/api/todos` | List with filters: `unit_id`, `is_completed` |
+| GET | `/api/todos` | List with filters: `date`, `month`+`year`, `from`+`to`, `is_completed`, `per_page` (all date filters are Gregorian and match `start_at`) |
 | POST | `/api/todos` | Create |
 | GET | `/api/todos/{todo}` | Show |
 | PUT | `/api/todos/{todo}` | Update |
@@ -186,6 +213,11 @@ Web UI: `TicketComments` Livewire modal on the tickets inbox page (add/reply/edi
 | POST | `/api/todos/{todo}/toggle-complete` | Toggle completion |
 
 Null-unit contract (#838, #917): a todo with `unit_id = null` belongs to its creator — the list, profile, search, and ticket picker show it only to the creator, and it serializes with `"unit": null` (key present, value null).
+
+Date filters (all Gregorian, all on `start_at`):
+- `?date=Y-m-d` — one day.
+- `?month=1..12&year=YYYY` — one Gregorian month; a lone `month` or `year` is a 200 no-op.
+- `?from=Y-m-d&to=Y-m-d` (#2146) — inclusive range, for a Persian month that spans two Gregorian months. Both bounds are required together, the format is strictly `Y-m-d`, `to >= from`, at most 62 calendar days counting both ends, and it cannot be combined with `date`/`month`/`year` — each violation is a 422. A Jalali date such as `1405/08/02` is a 422 here (the legacy `date` filter still returns 200 with 0 rows for it).
 
 ### Reports (`/api/reports`)
 
@@ -230,13 +262,25 @@ filters on `completed_at IS NOT NULL`, and without it those queries full-scan.
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `/api/hr/org-chart` | Full org tree with personnel counts per unit (nested JSON) |
+| GET | `/api/hr/org-chart` | Full scoped tree with personnel counts per unit (nested `children`) |
+| GET | `/api/hr/org-chart/expandable` | First page of the lazily expanding chart — `?initial_limit=` (1–100, default 20) scope-root units ordered by name, each `{id, name, parent_id, unit_type, personnel_count, has_children, level: 1}`; `meta.initial_limit` echoes the applied cap |
+| GET | `/api/hr/org-chart/subtree/{unitId}` | Children of `unitId` (the requested unit itself is **not** in `data`), each with `unit_type`, `personnel_count`, `has_children` and nested `children`; **404** when `unitId` is outside the caller's scope |
 | GET | `/api/hr/stats` | Aggregated HR stats (total, by unit/semat/tahsil/estekhdam/radif) |
 | GET | `/api/hr/vacancies` | Units with zero personnel — at most 100 rows, ordered by name then id; `meta.total` is the full count and may exceed `count(data)` |
-| GET | `/api/hr/personnel` | Paginated personnel list; filters: `search`, `unit_id`, `semat_id`, `tahsil_id`, `estekhdam_id`, `radif_id`, `status` |
+| GET | `/api/hr/personnel` | Paginated personnel list; `?per_page=` 1–100 (default 20); filters: `search`, `unit_id`, `semat_id`, `tahsil_id`, `estekhdam_id`, `radif_id`, `status` |
 | GET | `/api/hr/personnel/{n_code}` | Personnel detail (403 if out of scope); `phone`/`birth_date`/`hire_date` only for `kargozini\|manage_personnel` callers |
+| GET | `/api/hr/analytics/headcount-trend` | Cumulative headcount per month, oldest first — `?months=` 1–24 (default 12) |
+| GET | `/api/hr/analytics/vacancy-trend` | Units with zero personnel per month, oldest first — same `?months=` window |
+| GET | `/api/hr/analytics/staffing-ratio` | Personnel counts grouped by unit type and by semat; no parameters |
 
-All scoped via `AccessService::accessibleUnitIds()`. Web pages: `/hr-dashboard` + `/hr/org-chart` (permission `view_hr_dashboard`).
+- **Org-chart modes:** `/org-chart` returns the complete scoped tree in one response. `/org-chart/expandable` + `/org-chart/subtree/{unitId}` are the lazy pair for large trees: the first call lists scope roots only, and each expansion fetches the next level by unit id. Both honour the same scope-root predicate (a root whose parent is outside scope still counts as a root). A `parent_id` cycle is silently cut at `UnitAncestry::MAX_DEPTH`; no marker is emitted.
+- **Analytics windows (`months`):** validated by `ReportMonths` — missing/non-numeric falls back to 12, `0`/negatives/`>24` are **422**. Each month is a bucket, and empty months are present with `count: 0` (a `generate_series` window, same pattern as `DailySeries`). The series is oldest first; `months=12` yields exactly 12 buckets.
+- **Analytics shape:** `headcount-trend` and `vacancy-trend` return `{"data": [{"month": "YYYY-MM", "count": n}, …]}` (Gregorian `YYYY-MM`). `staffing-ratio` returns `{"data": {"by_unit_type": {label: n}, "by_semat": {label: n}}}`; a null label is bucketed as `نامشخص`, and rows without `s_id` are omitted from `by_semat`.
+- **Stock, not flow (#952):** headcount counts every in-scope person created on or before the end of the bucket; vacancy counts a unit as staffed from its first staffed month onward. Both use `persons.created_at` because `hire_date` is unpopulated.
+- **Authorization:** reads need `hr:read`; the dashboard-only surfaces (stats, personnel, vacancies, analytics) also need `view_hr_dashboard`, while the three org-chart reads accept `manage_org_chart|view_hr_dashboard` (ANY).
+- **Cache:** analytics 5 minutes, org chart 10 minutes, both in the `hr_stats` namespace and keyed by the caller's scope hash (plus `months`/`initial_limit`/`subtree`). All scoped via `AccessService::accessibleUnitIds()`.
+
+Web pages: `/hr-dashboard` + `/hr/org-chart` (permission `view_hr_dashboard`).
 
 ### Zabbix (`/api/zabbix`)
 
@@ -245,13 +289,13 @@ All scoped via `AccessService::accessibleUnitIds()`. Web pages: `/hr-dashboard` 
 | GET | `/api/zabbix/traffic` | Network traffic from Zabbix — item IDs must be registered on an active `zabbix_devices` row (else 422) |
 | GET | `/api/zabbix/multi-latest` | Multi-item latest values (cached) — same active-device allowlist (any unregistered ID rejects the whole request, 422) |
 
-**Item-ID allowlist (#1621):** both endpoints accept only item IDs present on an **active** `zabbix_devices` row (`ZabbixDevice::registeredItemIds()` — the union of the five id columns). The check runs inside validation, before any cache key is built or the upstream is called, so an unregistered ID never mints a cache entry. An empty registry is fail-closed (`Rule::in([])` rejects everything). Malformed input stays 422 with the same per-field keys; the 503 upstream contract is unchanged.
+**Item-ID allowlist (#1621):** both endpoints accept only item IDs present on an **active** `zabbix_devices` row (`ZabbixDevice::registeredItemIds()` — the union of the five id columns). The check runs inside validation, before any cache key is built or the upstream is called, so an unregistered ID never mints a cache entry. An empty registry is fail-closed (`Rule::in([])` rejects everything). Malformed input stays 422 with the same per-field keys; the 503 upstream contract is status 503 with `{"message": "Service temporarily unavailable"}` (the body key was normalized from `error` in T2/#2211).
 
 **Typed transport (issue #741):** controllers depend on the `App\Services\Zabbix\ZabbixClient` interface, not on `ZabbixService` directly.
 
 - `ZabbixResult` is a final value object: `success($data)` / `fail($failure, $message)`, read via `isOk()`, `failed()`, `data()`, `failure()`, `message()`. Failure kinds are `timeout`, `connection`, `invalid_response`, `error`.
 - `ServiceZabbixClient` is the only implementation (bound in `AppServiceProvider`); it is the single place raw service calls get classified.
-- Both controllers map a failure to **503**, unchanged. The old `catch (\Throwable)` around these calls is **gone** — the typed result is what guards them now, so do not restore the try/catch or drop the 503 mapping.
+- Both controllers map a failure to **503** with `{"message": "Service temporarily unavailable"}`. The typed result is the primary guard; the controllers still keep a `try/catch (\Throwable)` backstop that maps to the same 503 — do not remove either layer or the 503 mapping.
 - `tests/Unit/ZabbixAdapterTest.php` proves every classification (timeout, connection refused, HTTP error status, invalid JSON, unexpected throw) against a **stub client, with no Zabbix server**.
 - **Connection test (issue #713):** `ZabbixService::testApiConnection()` calls the real `apiinfo.version` RPC and throws unless the response carries a string `result`; `testConnection()` checks API reachability before item existence and surfaces the reported version.
 - **Per-page batching:** `/it/networks` and `/it/wireless` each issue **one batched poll**, not one request per gauge/widget.
@@ -324,6 +368,9 @@ recorded year; it is never read from an upper-layer row.
   looks empty. `meta.breaks = []`, `meta.classes = 0`.
 - `class` is the quantile bucket (`0..count(breaks)`, `null` when `rate` is `null`); `meta.breaks`
   are the 4 quantile boundaries (fewer when there are fewer distinct rates). Both are additive
+  and excluded for suppressed cells. Complementary suppression (#2433): when any unit cell in the
+  scope is suppressed, `disease-stats` suppresses its scope total too (`cases: null`, `rate: null`,
+  `suppressed: true`) so combining it with disclosed map markers cannot reveal a small cell.
   fields, safe for an older client to ignore.
 - `meta.unmapped_cases` reports cases that sit on no drawn feature (subject unit with no region,
   or a non-base unit) — they are surfaced, never guessed into a neighbouring polygon. `meta` is
@@ -348,8 +395,8 @@ two mutations ride their own `abilities:notifications:write` group.
 
 | Method | URL | Description |
 |---|---|---|
-| GET | `/api/notifications` | The caller's notifications, newest first (`created_at DESC`), **fixed `paginate(20)`** — there is no `per_page`; `?page=N` is the only paging parameter. Laravel resource collection: `data[]` + `links` + `meta` (nothing calls `JsonResource::withoutWrapping()`). |
-| GET | `/api/notifications/unread-count` | `{"count": n}` — the caller's `is_read = false` rows, no envelope. |
+| GET | `/api/notifications` | `?per_page=` accepts a strict positive integer, default **20**, maximum **100**; `0`, negatives, floats/decimals, exponent strings, booleans, arrays and malformed strings are **422** (`StrictInteger` + `PerPage(100)`, not a silent clamp). Without `since`/`cursor`: the caller's notifications, newest first (`created_at DESC`), paginated (`data` + `links` + `meta`), with `?page=N` / `?per_page=N`; `withQueryString()` keeps both in the links. With `?since=<ISO8601>`: only rows with `created_at >= since`, **ascending** (`created_at`, then `seq`), **at most `per_page` rows per poll** (default 20, max 100), response `data[]` + `meta.next_since` / `meta.next_cursor` / `meta.has_more` (no `links`). `?cursor=<positive int>` continues from `meta.next_cursor`; it wins over `since` and only returns rows with `seq > cursor` created at least 2 seconds ago. Laravel resource collection, so nothing calls `JsonResource::withoutWrapping()`. |
+| GET | `/api/notifications/unread-count` | `{"count": n}` — the caller's `is_read = false` rows, no envelope. Carries a strong `ETag` derived from the caller id + unread `count` + `MAX(created_at)`; a matching `If-None-Match` returns **304** with `Vary: Authorization`. The controller sets `Cache-Control: private, must-revalidate`, but the API-wide `NoStoreApiResponses` middleware applies after it, so the final header is `Cache-Control: private, no-store, max-age=0` for both the 200 and the 304. |
 | POST | `/api/notifications/{id}/read` | Marks one row read and stamps `read_at` → `{"success": true}`. Idempotent. An unknown id **or another user's id** → **404** (`where('user_id', …)->firstOrFail()`, not a 403). |
 | POST | `/api/notifications/read-all` | Marks every unread row of the caller read (`Notification::markAllAsRead()`, itself bound to `Auth::user()`) → `{"success": true}`. |
 
@@ -377,10 +424,46 @@ List item shape (`NotificationResource`, 11 keys — `id` is a UUID string, `bod
 }
 ```
 
+`since` / `cursor` pagination (issues #2141, #2232):
+
+- **Format:** ISO8601 timestamp (any `strtotime`-parseable date), converted to the app timezone.
+  Invalid or future values → **422**. `cursor` is a strict positive integer (booleans, floats,
+  decimals, exponent strings, arrays and malformed strings → **422** on `cursor`).
+- **Inclusive `>=`:** `created_at` is second-precise, so rows sharing the boundary second are
+  returned again and the client dedupes by `id`. Same-second rows are ordered by `seq` (insertion
+  order), which is what lets `next_cursor` reach the rest of a same-second page.
+- **`meta.next_since`** is the newest `created_at` returned (or the request's `since` when nothing
+  matched); **`meta.has_more`** is true when a `per_page + 1`th row exists (the 21st at the default
+  page size). Advance the cursor only after the page is persisted.
+- **`meta.next_cursor` is the progress guarantee.** It is the `seq` of the last returned row — the
+  monotonic insertion order, not the random UUID and not a same-second timestamp. Send it back as
+  `?cursor=<next_cursor>` (alone, or with `since`) until `meta.has_more` is false. With 21 rows in
+  one second at the default page size this takes exactly two polls instead of looping on page 1.
+  An empty cursor page echoes the input cursor; an empty legacy page without a cursor returns
+  `null`.
+- **`cursor` wins over `since`:** when present, the filter is `seq > cursor` (ascending by `seq`)
+  and `since` no longer filters rows; it is kept only for the retention guard below. Cursor mode
+  also hides rows whose `created_at` is younger than **2 seconds**, so a transaction that took a
+  `seq` but has not committed yet cannot be overtaken by a later committed row. The residual
+  assumption is that a write transaction stays open for less than 2 seconds — true for this
+  codebase's single-statement notification inserts.
+- **Retention resync:** a `since` older than the **7-day retention** (`CleanNotificationsJob`) may
+  point at swept rows, and a `cursor` whose row no longer exists for the caller (swept, or never
+  theirs) cannot be replayed incrementally. Either case answers with a full resync — the normal
+  newest-first page 1 plus **`meta.resync: true`** — and the client resets its local copy. The
+  resync links drop both `since` and `cursor`.
+- **Backward compatible:** the parameters are optional, so a client that sends neither keeps the
+  pre-#2141 contract unchanged; a client that sends only `since` keeps the inclusive timestamp
+  path and ignores `next_cursor` if it wants.
+- **ETag does not free the rate-limit budget.** `throttle:api-user` (60/min per user) runs before
+  the controller, so a 304 spends a request exactly like a 200. Phase 1 is a payload optimisation
+  only; push (phase 2) is a separate issue.
+
 Errors: **401** without a token; **403** without the ability — including a **pre-split token**,
 which holds only `notifications:read` and gets 403 on both POST routes until it re-logs-in /
-re-mints (no migration code, by design); **404** from `{id}/read` for an unknown or foreign id.
-No request body or query parameter is validated on any of the four.
+re-mints (no migration code, by design); **404** from `{id}/read` for an unknown or foreign id;
+**422** for an invalid/future `since`, an invalid `cursor` or an invalid `per_page` (see the list
+row above). No request body is validated on any of the four.
 
 ### GIS Map Layers (`/api/gis/*`, issues #690, #895, #1743)
 
@@ -575,16 +658,19 @@ Blade:
 
 ### Docker (local development)
 
-`docker-compose-pgsql-.yml` runs the full stack:
+`docker-compose-pgsql-.yml` runs PostGIS and Redis (Redis uses AOF plus a
+bounded `256mb` `volatile-lru` policy):
 
 | Service | Image | Port |
 |---|---|---|
 | PostGIS | `postgis/postgis:16-3.4` | 5432 |
 | Redis | `redis:8.12.0` (requirepass `REDIS_PASSWORD`) | 6379 |
-| pgAdmin | `dpage/pgadmin4:9.19.0` | 8082 |
-| phpRedisAdmin | `erikdubbelboer/phpredisadmin:1.28.0` | 8083 |
 
 `docker compose -f docker-compose-pgsql-.yml up -d`
+
+Optional admin UIs (`pgAdmin` 8082, `phpRedisAdmin` 8083) live in
+`docker-compose-pgsql-tools.yml` behind the `tools` profile and require
+`PGADMIN_DEFAULT_PASSWORD` — see `install-guid.md` §5.
 
 > **Note:** Postgres only reads `POSTGRES_PASSWORD` on first init of the `postgis_data` volume. To change a password on an existing volume: `docker exec -it h-dashboard-postgis psql -U <user> -d <db> -c "ALTER USER <user> WITH PASSWORD '<new>';\"`. Recreating without `-v` does NOT apply the change.
 
@@ -609,8 +695,20 @@ REDIS_PASSWORD=123
 
 ZABBIX_URL=http://127.0.0.1:8443/api_jsonrpc.php
 ZABBIX_TOKEN=...
-# Map tiles: only TILE_URL_TEMPLATE has any effect (TILE_SERVER_* were retired in #1508).
-TILE_URL_TEMPLATE=https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png
+# ── Map gateway (#2194) ──
+# One host and scheme for tiles, routing and geocoding; each service adds its
+# own gateway port and path prefix. Change MAP_SERVER_SCHEME to https once.
+MAP_SERVER_IP=127.0.0.1
+MAP_SERVER_SCHEME=http
+MAP_TILES_PORT=8080
+MAP_TILES_PATH=/tiles
+MAP_ROUTING_PORT=8080
+MAP_ROUTING_PATH=/routing
+MAP_GEOCODING_PORT=8080
+MAP_GEOCODING_PATH=/nominatim
+# Optional tile override (public OSM or a same-origin proxy). Leave EMPTY to
+# use the shared Gateway; only a non-empty value overrides it.
+TILE_URL_TEMPLATE=
 ```
 
 ### Build Commands

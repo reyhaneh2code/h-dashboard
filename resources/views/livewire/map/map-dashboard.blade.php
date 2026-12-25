@@ -1,23 +1,14 @@
 <?php
-use App\Models\Ticket;
-use Livewire\Component;
 use Livewire\Attributes\Url;
+use Livewire\Component;
+
 return new class extends Component
 {
     #[Url(as: 'bbox')]
     public $bbox = null;
 
     #[Url(as: 'layers')]
-    public $layers = 'units';
-
-    #[Url(as: 'filter_hardware')]
-    public $filterHardware = '';
-
-    #[Url(as: 'filter_priority')]
-    public $filterPriority = '';
-
-    #[Url(as: 'filter_status')]
-    public $filterStatus = '';
+    public $layers = 'diseases';
 
     public $mapCenterLat = 36.669343;
 
@@ -38,10 +29,17 @@ return new class extends Component
 
     public string $diseaseTo = '';
 
+    /**
+     * Month-based period UI (#2432). Values are Jalali `Y/m`; the API still
+     * receives `Y/m/01` and snaps both ends to full Jalali months (#2431).
+     */
+    public string $diseaseMonthFrom = '';
+
+    public string $diseaseMonthTo = '';
+
     protected $listeners = [
         'mapMoved' => 'onMapMoved',
         'layerToggled' => 'onLayerToggled',
-        'filterChanged' => 'onFilterChanged',
         'unitSelected' => 'onUnitSelected',
     ];
 
@@ -54,36 +52,106 @@ return new class extends Component
 
     public function mount()
     {
-        $this->diseaseFrom = \Morilog\Jalali\Jalalian::now()->getYear().'/01/01';
+        $now = \Morilog\Jalali\Jalalian::now();
+        $year = $now->getYear();
+        $this->diseaseFrom = $year.'/01/01';
         $this->diseaseTo = \App\Support\JalaliDateFormatter::format(now());
+        $this->diseaseMonthFrom = $year.'/01';
+        $this->diseaseMonthTo = sprintf('%04d/%02d', $year, $now->getMonth());
     }
 
     /**
-     * Options for the ticket-priority filter (#954).
-     *
-     * Built from `Ticket::PRIORITIES` — the canonical app vocabulary — so the
-     * filter can never offer a value (e.g. the DB-only `medium`/`high`) that
-     * no report bucket reads. The "all" option (empty value) must stay first.
+     * Persian month options for the month-based period filter (#2432): the
+     * previous and current Persian years up to the current month.
      *
      * @return array<int, array{value: string, label: string}>
      */
-    public function priorityOptions(): array
+    public function diseaseMonthOptions(): array
     {
-        // Partial by design: a value added to Ticket::PRIORITIES without a
-        // Persian label falls back to the raw identifier below.
-        /** @var array<string, string> $labels */
-        $labels = ['low' => 'پایین', 'normal' => 'عادی', 'urgent' => 'فوری'];
-
-        return [
-            ['value' => '', 'label' => 'همه اولویت‌ها'],
-            ...array_map(
-                fn (string $priority): array => [
-                    'value' => $priority,
-                    'label' => $labels[$priority] ?? $priority,
-                ],
-                Ticket::PRIORITIES,
-            ),
+        /** @var array<int, string> $names */
+        $names = [
+            1 => 'فروردین', 2 => 'اردیبهشت', 3 => 'خرداد', 4 => 'تیر',
+            5 => 'مرداد', 6 => 'شهریور', 7 => 'مهر', 8 => 'آبان',
+            9 => 'آذر', 10 => 'دی', 11 => 'بهمن', 12 => 'اسفند',
         ];
+
+        $now = \Morilog\Jalali\Jalalian::now();
+        $currentYear = $now->getYear();
+        $currentMonth = $now->getMonth();
+        $options = [];
+
+        for ($year = $currentYear - 1; $year <= $currentYear; $year++) {
+            for ($month = 1; $month <= 12; $month++) {
+                if ($year === $currentYear && $month > $currentMonth) {
+                    break;
+                }
+
+                $options[] = [
+                    'value' => sprintf('%04d/%02d', $year, $month),
+                    'label' => sprintf('%s %d', $names[$month], $year),
+                ];
+            }
+        }
+
+        return $options;
+    }
+
+    /**
+     * Hierarchical organization-scope options, limited to the caller's
+     * accessible units (#2432). Labels are indented by tree depth so
+     * province / county / center levels read as one hierarchy; the server
+     * still enforces `unit_id` against the same accessible scope.
+     *
+     * @return array<int, array{value: string, label: string}>
+     */
+    public function diseaseScopeOptions(): array
+    {
+        $accessibleIds = array_map(
+            'intval',
+            app(\App\Services\AccessService::class)->accessibleUnitIds()
+        );
+
+        $units = \App\Models\Unit::query()
+            ->whereIn('id', $accessibleIds)
+            ->orderBy('name')
+            ->get(['id', 'name', 'parent_id']);
+
+        /** @var array<int, array<int, \App\Models\Unit>> $children */
+        $children = [];
+        $byId = [];
+        foreach ($units as $unit) {
+            $byId[$unit->id] = $unit;
+        }
+        $roots = [];
+        foreach ($units as $unit) {
+            $parentId = $unit->parent_id;
+            if ($parentId !== null && isset($byId[$parentId]) && $parentId !== $unit->id) {
+                $children[$parentId][] = $unit;
+            } else {
+                $roots[] = $unit;
+            }
+        }
+
+        $options = [['value' => '', 'label' => 'همه محدوده‌های مجاز']];
+        $visited = [];
+        $walk = function (\App\Models\Unit $unit, int $depth) use (&$walk, &$options, &$visited, $children): void {
+            if (isset($visited[$unit->id])) {
+                return;
+            }
+            $visited[$unit->id] = true;
+            $options[] = [
+                'value' => (string) $unit->id,
+                'label' => str_repeat('— ', $depth).$unit->name,
+            ];
+            foreach ($children[$unit->id] ?? [] as $child) {
+                $walk($child, $depth + 1);
+            }
+        };
+        foreach ($roots as $root) {
+            $walk($root, 0);
+        }
+
+        return $options;
     }
 
     public function onMapMoved($data)
@@ -100,30 +168,19 @@ return new class extends Component
 
     public function onLayerToggled($layer)
     {
-        $layers = explode(',', $this->layers);
+        // #2432/#2433: this page is disease-only; the other GIS layers are
+        // served by their own pages and are no longer toggled here.
+        if ($layer !== 'diseases') {
+            return;
+        }
+
+        $layers = array_values(array_filter(explode(',', $this->layers)));
         if (in_array($layer, $layers)) {
             $layers = array_diff($layers, [$layer]);
         } else {
             $layers[] = $layer;
         }
         $this->layers = implode(',', $layers);
-    }
-
-    /** @var array<string, string> Explicit allowlist of client keys → component properties. */
-    private const FILTER_PROPERTY_MAP = [
-        'hardware_type' => 'filterHardware',
-        'ticket_priority' => 'filterPriority',
-        'ticket_status' => 'filterStatus',
-    ];
-
-    public function onFilterChanged($filters)
-    {
-        foreach ($filters as $key => $value) {
-            $property = self::FILTER_PROPERTY_MAP[$key] ?? null;
-            if ($property !== null) {
-                $this->$property = $value;
-            }
-        }
     }
 
     public function onUnitSelected($unitId)
@@ -157,12 +214,23 @@ return new class extends Component
 ?>
 
 <div>
-    {{-- #1535: the root below is `wire:ignore`, so the server-gated help body
-         could never be morphed into it. The modal therefore lives OUTSIDE the
-         ignored subtree and this plain wrapper keeps the component at a single
-         Livewire root (two roots throw MultipleRootElementsDetectedException).
-         The button stays inside the ignored toolbar: `wire:click` is bound at
-         component init, and `help-modal.spec.ts` pins that it still opens. --}}
+    {{-- #2452: same shared page header as every other authenticated page, so
+         `/map` carries the application's title/actions/theme control in the
+         exact shared position instead of a map-local replacement. --}}
+    <x-header title="نقشه بیماری‌ها" separator progress-indicator>
+        <x-slot:actions>
+            <x-help:button section="maps" wireModel="showHelpModal" />
+            <x-theme-selector/>
+        </x-slot:actions>
+    </x-header>
+
+    {{-- #1535: the map subtree below is `wire:ignore`, so the server-gated help
+         body could never be morphed into it. The modal therefore lives OUTSIDE
+         the ignored subtree and this plain wrapper keeps the component at a
+         single Livewire root (two roots throw MultipleRootElementsDetectedException).
+         The shared header's help button is outside `wire:ignore`, so its
+         `wire:click` binds at component init and `help-modal.spec.ts` pins that
+         it still opens. --}}
     <x-help:modal wireModel="showHelpModal" section="maps" />
 
     <div
@@ -176,136 +244,223 @@ return new class extends Component
         data-zoom="{{ $mapZoom }}"
         data-disease-from="{{ $diseaseFrom }}"
         data-disease-to="{{ $diseaseTo }}"
+        data-disease-month-from="{{ $diseaseMonthFrom }}"
+        data-disease-month-to="{{ $diseaseMonthTo }}"
     >
-    <!-- Map Toolbar -->
-    <div class="absolute top-4 left-4 right-4 z-10 flex flex-wrap gap-2 justify-between p-2 bg-base-100/90 backdrop-blur rounded-box shadow-lg">
-        <!-- Layer Controls -->
-        <div class="flex items-center gap-2">
-            <span class="text-sm font-medium text-base-content/70">لایه‌ها:</span>
-            <button type="button"
-                   class="btn btn-xs btn-ghost gap-1"
-                   :class="{ 'btn-primary': activeLayers.includes('units') }"
-                   @click="toggleLayer('units')">
-                <i class="fa fa-map-marker-alt"></i> واحدها
+    <!-- Map Toolbar — disease-first page (#2432), compacted for #2446 -->
+    <div class="map-panel absolute top-2 left-2 right-2 md:top-3 md:left-3 md:right-3 z-10 flex flex-col gap-1.5 p-2 rounded-box shadow-lg max-h-[55vh] overflow-y-auto">
+        <div class="flex flex-wrap gap-2 justify-between items-center">
+            <button type="button" id="disease-panel-toggle"
+                    class="btn btn-xs btn-ghost gap-1 md:hidden"
+                    @click="toggleDiseasePanel()">
+                <i class="fa fa-sliders-h"></i>
+                <span>فیلترها</span>
             </button>
-            {{-- #1743: this layer's endpoint requires `manage_hardware`; a
-                 `map`-only viewer would get a 403, and `apiFetch()`'s 403
-                 latch (#1532) is page-terminal — the whole map would stop
-                 loading. So the button is not rendered at all. --}}
-            @can('manage_hardware')
-            <button type="button"
-                   class="btn btn-xs btn-ghost gap-1"
-                   :class="{ 'btn-primary': activeLayers.includes('hardware') }"
-                   @click="toggleLayer('hardware')">
-                <i class="fa fa-desktop"></i> سخت‌افزار
-            </button>
-            @endcan
-            {{-- #1743: same reasoning — `/api/gis/tickets` now mirrors the
-                 `/api/tickets` gate. --}}
-            @canany(['view_assigned_tickets', 'view_all_tickets'])
-            <button type="button"
-                   class="btn btn-xs btn-ghost gap-1"
-                   :class="{ 'btn-primary': activeLayers.includes('tickets') }"
-                   @click="toggleLayer('tickets')">
-                <i class="fa fa-ticket"></i> تیکت‌ها
-            </button>
-            @endcanany
-            {{-- #1246: aggregate-only disease layer. Same `map` gate as the rest
-                 of this page — `/api/gis/disease*` carries counts/rates, never
-                 patient data (decision 18). --}}
             <button type="button" id="disease-layer-toggle"
-                   class="btn btn-xs btn-ghost gap-1"
-                   :class="{ 'btn-primary': activeLayers.includes('diseases') }"
-                   @click="toggleLayer('diseases')">
+                    class="btn btn-xs btn-ghost gap-1"
+                    :class="{ 'btn-primary': activeLayers.includes('diseases') }"
+                    @click="toggleLayer('diseases')">
                 <i class="fa fa-virus"></i> بیماری‌ها
             </button>
         </div>
 
-        <!-- Filters -->
-        <div class="flex items-center gap-2">
-            <select x-model="filters.hardware_type" @change="setFilter('hardware_type', $event.target.value)"
-                    class="select select-sm w-32" x-show="activeLayers.includes('hardware')">
-                <option value="">همه انواع</option>
-                <option value="laptop">لپ‌تاپ</option>
-                <option value="pc">دسکتاپ</option>
-                <option value="server">سرور</option>
-                <option value="printer">پرینتر</option>
-            </select>
-
-            <select x-model="filters.ticket_priority" @change="setFilter('ticket_priority', $event.target.value)"
-                    class="select select-sm w-28" x-show="activeLayers.includes('tickets')">
-                @foreach ($this->priorityOptions() as $option)
-                    <option value="{{ $option['value'] }}">{{ $option['label'] }}</option>
-                @endforeach
-            </select>
-
-            <select x-model="filters.ticket_status" @change="setFilter('ticket_status', $event.target.value)"
-                    class="select select-sm w-28" x-show="activeLayers.includes('tickets')">
-                <option value="">همه وضعیت‌ها</option>
-                <option value="created">ایجاد شده</option>
-                <option value="forwarded">ارجاع شده</option>
-                <option value="accepted">پذیرفته شده</option>
-                <option value="completed">تکمیل شده</option>
-            </select>
-        </div>
-
-        {{-- #1246: disease controls. Hidden until the layer is on; the row is
-             full-width so `flex-wrap` pushes it onto a second line instead of
-             squeezing the layer buttons. All state is Alpine — this panel does
-             no server round-trip. --}}
+        {{-- #2432: disease controls. Panel is collapsible on small screens and
+             open by default on desktop; all filter state is Alpine and the
+             server re-enforces the organization scope on every API call. --}}
         <div id="disease-controls"
              x-show="activeLayers.includes('diseases')"
              x-cloak
-             class="w-full flex flex-wrap items-end gap-2 border-t border-base-300 pt-2">
-            <select id="disease-select"
-                    x-model.number="disease.id"
-                    @change="loadDiseaseLayer(true)"
-                    class="select select-sm w-48">
-                <option value="">انتخاب بیماری</option>
-                <template x-for="d in diseases" :key="d.id">
-                    <option :value="d.id" x-text="d.name_fa"></option>
-                </template>
-            </select>
+             class="flex flex-col gap-1.5 map-divider pt-1.5">
+            <div id="disease-filters"
+                 x-show="diseasePanelOpen"
+                 class="flex flex-col gap-1.5">
+                <div class="flex flex-wrap items-end gap-1.5">
+                    <label class="flex flex-col gap-0.5 text-[11px]">
+                        <span class="map-muted">بیماری</span>
+                        <select id="disease-select"
+                                x-model.number="disease.id"
+                                @change="onDiseaseChange()"
+                                class="select select-sm w-44">
+                            <option value="">انتخاب بیماری</option>
+                            <template x-for="d in diseases" :key="d.id">
+                                <option :value="d.id" x-text="d.name_fa"></option>
+                            </template>
+                        </select>
+                    </label>
 
-            <input id="disease_date_from" data-jdp readonly value="{{ $diseaseFrom }}"
-                   class="input input-sm w-32" aria-label="از تاریخ" />
-            <input id="disease_date_to" data-jdp readonly value="{{ $diseaseTo }}"
-                   class="input input-sm w-32" aria-label="تا تاریخ" />
+                    <label class="flex flex-col gap-0.5 text-[11px]">
+                        <span class="map-muted">از ماه</span>
+                        <select id="disease_month_from"
+                                x-model="diseaseMonthFrom"
+                                @change="onDiseasePeriodChange()"
+                                class="select select-sm w-32">
+                            @foreach ($this->diseaseMonthOptions() as $option)
+                                <option value="{{ $option['value'] }}">{{ $option['label'] }}</option>
+                            @endforeach
+                        </select>
+                    </label>
+                    <label class="flex flex-col gap-0.5 text-[11px]">
+                        <span class="map-muted">تا ماه</span>
+                        <select id="disease_month_to"
+                                x-model="diseaseMonthTo"
+                                @change="onDiseasePeriodChange()"
+                                class="select select-sm w-32">
+                            @foreach ($this->diseaseMonthOptions() as $option)
+                                <option value="{{ $option['value'] }}">{{ $option['label'] }}</option>
+                            @endforeach
+                        </select>
+                    </label>
 
-            <span x-show="diseaseLoading" class="loading loading-spinner loading-xs"></span>
-            <span id="disease-error" x-show="diseaseError" class="text-error text-xs"
-                  x-text="diseaseError"></span>
+                    <label class="flex flex-col gap-0.5 text-[11px]">
+                        <span class="map-muted">محدوده سازمانی</span>
+                        <select id="disease-scope"
+                                x-model="scopeUnitId"
+                                @change="onScopeChange()"
+                                class="select select-sm w-48">
+                            @foreach ($this->diseaseScopeOptions() as $option)
+                                <option value="{{ $option['value'] }}">{{ $option['label'] }}</option>
+                            @endforeach
+                        </select>
+                    </label>
 
-            <div id="disease-legend"
-                 x-show="diseaseLevel === 'region' && diseaseLegend.length"
-                 class="flex flex-wrap items-center gap-2 text-xs">
-                <template x-for="row in diseaseLegend" :key="row.label">
-                    <span class="flex items-center gap-1">
-                        <span class="inline-block w-3 h-3 rounded"
-                              :style="{ background: row.color }"></span>
-                        <span x-text="row.label"></span>
+                    <div class="flex flex-col gap-0.5 text-[11px]">
+                        <span class="map-muted">نمایش</span>
+                        <div class="join" role="group" aria-label="نوع نمایش نقشه">
+                            <button type="button" id="disease-view-heatmap"
+                                    class="btn btn-sm join-item"
+                                    :class="{ 'btn-primary': diseaseView === 'heatmap' }"
+                                    @click="setDiseaseView('heatmap')">
+                                نقشه حرارتی
+                            </button>
+                            <button type="button" id="disease-view-choropleth"
+                                    class="btn btn-sm join-item"
+                                    :class="{ 'btn-primary': diseaseView === 'choropleth' }"
+                                    @click="setDiseaseView('choropleth')">
+                                نقشه منطقه‌ای
+                            </button>
+                        </div>
+                    </div>
+
+                    <button type="button" id="disease-markers-toggle"
+                            class="btn btn-sm gap-1"
+                            :class="{ 'btn-primary': diseaseMarkersVisible }"
+                            :aria-pressed="diseaseMarkersVisible ? 'true' : 'false'"
+                            title="نمایش یا پنهان‌کردن نشانگرها"
+                            @click="toggleDiseaseMarkers()">
+                        <i class="fa fa-map-marker-alt"></i>
+                        <span>نشانگرها</span>
+                    </button>
+                </div>
+
+                <div id="disease-active-filters" class="flex flex-wrap items-center gap-1 text-[11px]">
+                    <span class="map-muted">فیلترهای فعال:</span>
+                    <span class="map-chip" x-show="disease.id" x-text="activeDiseaseLabel()"></span>
+                    <span class="map-chip" x-show="diseaseMonthFrom && diseaseMonthTo" x-text="diseasePeriodText"></span>
+                    <span class="map-chip" x-show="scopeUnitId" x-text="activeScopeLabel()"></span>
+                    <span class="map-chip" x-show="diseaseView === 'choropleth'">نمای منطقه‌ای</span>
+                    <button type="button" id="disease-reset-filters"
+                            class="btn btn-xs btn-ghost gap-1"
+                            @click="resetDiseaseFilters()">
+                        <i class="fa fa-undo"></i>
+                        <span>بازنشانی</span>
+                    </button>
+                </div>
+            </div>
+
+            {{-- #2432: summary from `/api/gis/disease-stats` (suppression-safe)
+                 and safe top-density + unmapped extras; compact inline chips (#2446). --}}
+            <div id="disease-summary" class="flex flex-wrap gap-1 items-center text-[11px]">
+                <span class="map-chip">
+                    <span class="map-muted">موارد</span>
+                    <strong id="disease-stats-cases" x-text="diseaseStatsCasesLabel()"></strong>
+                </span>
+                <span class="map-chip">
+                    <span class="map-muted">جمعیت</span>
+                    <strong id="disease-stats-population" x-text="diseaseStatsPopulationLabel()"></strong>
+                </span>
+                <span class="map-chip">
+                    <span class="map-muted">نرخ در ۱۰٬۰۰۰ نفر</span>
+                    <strong id="disease-stats-rate" x-text="diseaseStatsRateLabel()"></strong>
+                </span>
+                <span class="map-chip" x-show="diseaseUnmappedLabel">
+                    <span class="map-muted">موارد بدون منطقه</span>
+                    <strong id="disease-unmapped" x-text="diseaseUnmappedLabel"></strong>
+                </span>
+                <details class="map-chip" x-show="diseaseTopAreas.length" open>
+                    <summary class="cursor-pointer map-muted">مناطق با تراکم بالاتر</summary>
+                    <ul id="disease-top-areas" class="mt-1 space-y-0.5 min-w-44">
+                        <template x-for="area in diseaseTopAreas" :key="area.id">
+                            <li class="flex justify-between gap-2">
+                                <span x-text="area.name"></span>
+                                <span class="map-muted" x-text="area.label"></span>
+                            </li>
+                        </template>
+                    </ul>
+                </details>
+                <span x-show="diseaseStatsLoading" class="loading loading-spinner loading-xs self-center"></span>
+                <span id="disease-stats-error" x-show="diseaseStatsError"
+                      class="text-error self-center" x-text="diseaseStatsError"></span>
+            </div>
+
+            <div id="disease-error" x-show="diseaseError"
+                 class="flex flex-wrap items-center gap-1.5 text-error text-xs" role="alert">
+                <span x-text="diseaseError"></span>
+                <button type="button" id="disease-retry"
+                        class="btn btn-xs btn-ghost"
+                        @click="retryDiseaseLayer()">
+                    تلاش دوباره
+                </button>
+            </div>
+        </div>
+    </div>
+
+    {{-- #2446: loading and empty states over the map area (never fake blobs). --}}
+    <div id="disease-loading"
+         x-show="diseaseLoading"
+         x-cloak
+         class="map-state-card absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 flex items-center gap-2 px-4 py-2 rounded-box shadow-lg text-sm pointer-events-none">
+        <span class="loading loading-spinner loading-sm"></span>
+        <span>در حال بارگذاری داده‌های نقشه…</span>
+    </div>
+    <div id="disease-empty"
+         x-show="diseaseEmpty"
+         x-cloak
+         class="map-state-card absolute top-1/3 left-1/2 -translate-x-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1 px-4 py-3 rounded-box shadow-lg text-center text-xs max-w-xs">
+        <i class="fa fa-map"></i>
+        <strong>داده‌ای برای نمایش وجود ندارد</strong>
+        <span class="map-muted">در بازه یا محدوده انتخاب‌شده داده‌ای برای این بیماری ثبت نشده است.</span>
+    </div>
+
+    {{-- #2446: compact RTL legend card at the bottom-left (away from Leaflet attribution). --}}
+    <div id="disease-legend"
+         x-show="diseaseLegend.length"
+         x-cloak
+         dir="rtl"
+         class="map-legend-card absolute bottom-3 left-3 md:bottom-4 md:left-4 z-10 w-64 max-w-[calc(100%-1.5rem)] rounded-box shadow-lg p-2 text-[11px] space-y-1">
+        <template x-for="row in diseaseLegend" :key="row.label">
+            <div>
+                <div class="flex flex-col gap-0.5 w-full" x-show="row.gradient">
+                    <span class="inline-block w-full h-2.5 rounded-full border border-[color:var(--map-border)]"
+                          :style="{ background: row.background }"></span>
+                    <span class="flex justify-between text-[10px] map-muted">
+                        <span>کم</span>
+                        <span>متوسط</span>
+                        <span>زیاد</span>
+                        <span>بسیار زیاد</span>
                     </span>
-                </template>
-                <span class="text-base-content/60">نرخ در هر ۱۰٬۰۰۰ نفر</span>
+                    <span class="map-muted" x-text="row.label"></span>
+                </div>
+                <span class="flex items-center gap-1" x-show="row.swatch">
+                    <span class="inline-block w-3 h-3 rounded border border-[color:var(--map-border)]"
+                          :style="{ background: row.background }"></span>
+                    <span x-text="row.label"></span>
+                </span>
             </div>
-        </div>
-
-        <!-- Stats Panel -->
-        <div class="flex items-center gap-4 text-sm">
-            <div class="badge badge-primary gap-1">
-                <i class="fa fa-map-marker-alt"></i>
-                <span>واحدها: <span x-text="stats.units"></span></span>
-            </div>
-            <div class="badge badge-secondary gap-1">
-                <i class="fa fa-desktop"></i>
-                <span>سخت‌افزار: <span x-text="stats.hardware"></span></span>
-            </div>
-            <div class="badge badge-warning gap-1">
-                <i class="fa fa-ticket"></i>
-                <span>تیکت باز: <span x-text="stats.open_tickets"></span></span>
-            </div>
-            <x-help:button section="maps" wireModel="showHelpModal" />
-        </div>
+        </template>
+        <div id="disease-legend-hint"
+             class="map-divider pt-1 text-[10px] map-muted"
+             x-text="diseaseLegendHint()"></div>
+        <div class="text-[10px] map-muted" x-show="diseasePeriodText" x-text="diseasePeriodText"></div>
     </div>
 
     {{-- #1532: one banner for the whole page when `/api/gis/*` answers 401 —
@@ -347,6 +502,10 @@ return new class extends Component
     .map-popup { min-width: 200px; font-family: inherit; }
     .map-popup-narrow { min-width: 160px; font-family: inherit; }
     .map-marker-diamond { width: 12px; height: 12px; transform: rotate(45deg); border: 2px solid white; box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3); }
+    /* #2446/#2450: tile filters and overlay/control theming live in the
+       scoped #map-container[data-map-theme] rules in resources/css/app.css;
+       map-dashboard.js mirrors the global app theme into data-map-theme. */
+    .disease-heat-surface { pointer-events: none; }
 </style>
 
     </div>
@@ -362,13 +521,5 @@ return new class extends Component
          and a blank map (#028). Livewire injects `@assets` into <head> and
          evaluates new head assets before the navigation completes. --}}
     <script src="{{ asset('js/leaflet/leaflet.js') }}"></script>
-@endassets
-
-@assets
-    {{-- #1246: the disease period pickers. Same `@assets` rationale as Leaflet
-         above — `jalalidatepicker` must exist before this page's Alpine
-         `init()` starts watching, and a pushed tag would arrive after Alpine
-         on `wire:navigate`. The CSS is global (`layouts/app.blade.php`). --}}
-    <script src="{{ asset('js/other/jalalidatepicker.min.js') }}"></script>
 @endassets
 

@@ -35,7 +35,102 @@ class ApiLoginTest extends TestCase
         ]);
 
         $response->assertOk()
-            ->assertJsonStructure(['token']);
+            ->assertJsonStructure(['token', 'expires_at', 'expires_in']);
+    }
+
+    public function test_login_returns_expiry_metadata(): void
+    {
+        $this->freezeTime();
+        config(['sanctum.expiration' => 1440]);
+
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $response = $this->postJson('/api/login', [
+            'n_code' => $user->n_code,
+            'password' => 'password',
+        ]);
+
+        $response->assertOk()
+            ->assertJsonPath('expires_at', now()->addMinutes(1440)->toISOString())
+            ->assertJsonPath('expires_in', 86400);
+
+        // F07: the canonical wire format is UTC (`Z`) with microseconds.
+        $this->assertMatchesRegularExpression(
+            '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/',
+            (string) $response->json('expires_at'),
+        );
+
+        $token = $user->tokens()->latest('id')->first();
+
+        $this->assertNotNull($token);
+        $this->assertNotNull($token->expires_at);
+        // Postgres stores second precision, so compare the wall clock.
+        $this->assertSame(
+            now()->addMinutes(1440)->toDateTimeString(),
+            $token->expires_at->toDateTimeString()
+        );
+    }
+
+    /**
+     * #2325 P1-1: the login body must match the committed OpenAPI schema —
+     * in particular `expires_at` is a nullable ISO-8601 string, never
+     * null-only.
+     */
+    public function test_login_response_shape_matches_the_documented_contract(): void
+    {
+        $this->freezeTime();
+        config(['sanctum.expiration' => 1440]);
+
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $body = $this->postJson('/api/login', [
+            'n_code' => $user->n_code,
+            'password' => 'password',
+        ])->assertOk()->json();
+
+        $spec = json_decode(
+            (string) file_get_contents(base_path('docs/api/openapi.json')),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $schema = $spec['paths']['/login']['post']['responses']['200']['content']['application/json']['schema'];
+
+        $this->assertEqualsCanonicalizing($schema['required'], array_keys($body));
+        $this->assertIsString($body['token']);
+        $this->assertNotSame('', $body['token']);
+        $this->assertIsArray($body['abilities']);
+        foreach ($body['abilities'] as $ability) {
+            $this->assertIsString($ability);
+        }
+        $this->assertIsString($body['expires_at']);
+        $this->assertMatchesRegularExpression(
+            '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/',
+            $body['expires_at'],
+        );
+        $this->assertIsInt($body['expires_in']);
+        $this->assertSame(['string', 'null'], $schema['properties']['expires_at']['type']);
+    }
+
+    public function test_login_returns_null_expiry_when_expiration_is_zero(): void
+    {
+        $this->freezeTime();
+        config(['sanctum.expiration' => 0]);
+
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $response = $this->postJson('/api/login', [
+            'n_code' => $user->n_code,
+            'password' => 'password',
+        ]);
+
+        $response->assertOk()
+            ->assertJsonPath('expires_at', null)
+            ->assertJsonPath('expires_in', null);
+
+        $token = $user->tokens()->latest('id')->first();
+
+        $this->assertNotNull($token);
+        $this->assertNull($token->expires_at);
     }
 
     public function test_login_rejects_n_code_longer_than_ten_characters(): void
@@ -58,6 +153,66 @@ class ApiLoginTest extends TestCase
 
         $response->assertStatus(422)
             ->assertJsonValidationErrors(['password']);
+    }
+
+    public function test_login_rejects_array_password(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $response = $this->postJson('/api/login', [
+            'n_code' => $user->n_code,
+            'password' => ['x'],
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['password']);
+
+        $this->assertSame(0, $user->tokens()->count());
+    }
+
+    public function test_login_rejects_object_password(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $response = $this->postJson('/api/login', [
+            'n_code' => $user->n_code,
+            'password' => ['a' => 'b'],
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['password']);
+
+        $this->assertSame(0, $user->tokens()->count());
+    }
+
+    public function test_login_rejects_array_n_code(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $response = $this->postJson('/api/login', [
+            'n_code' => ['x'],
+            'password' => 'password',
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['n_code']);
+
+        $this->assertSame(0, $user->tokens()->count());
+    }
+
+    public function test_login_rejects_numeric_n_code(): void
+    {
+        ['user' => $user] = $this->createUserWithUnit();
+
+        $response = $this->postJson('/api/login', [
+            'n_code' => 1234567890,
+            'password' => 'password',
+        ]);
+
+        $response->assertStatus(422)
+            ->assertJsonValidationErrors(['n_code']);
+
+        $this->assertSame(0, $user->tokens()->count());
     }
 
     public function test_login_returns_401_with_invalid_credentials(): void
@@ -105,8 +260,9 @@ class ApiLoginTest extends TestCase
         $response = $this->withHeader('Authorization', "Bearer {$token}")
             ->getJson('/api/user');
 
+        // API audit: `/api/user` masks the national code like `/api/me`.
         $response->assertOk()
-            ->assertJsonFragment(['n_code' => $user->n_code]);
+            ->assertJsonFragment(['n_code' => $user->maskedNCode()]);
     }
 
     public function test_token_created_with_flutter_app_name(): void

@@ -17,10 +17,17 @@ use App\Http\Controllers\Api\TodoController;
 use App\Http\Controllers\Api\TrafficController;
 use App\Http\Controllers\Api\UnitController;
 use App\Http\Controllers\TicketAttachmentController;
+use App\Models\PersonalAccessToken as FamilyToken;
+use App\Models\Unit;
 use App\Models\User;
+use App\Services\ActivityLogService;
+use App\Support\ApiTokenFamilies;
+use App\Support\TokenAbilities;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\PersonalAccessToken;
@@ -28,8 +35,8 @@ use Laravel\Sanctum\PersonalAccessToken;
 // Login route — stricter rate limit
 Route::post('/login', function (Request $request) {
     $credentials = $request->validate([
-        'n_code' => 'required|max:10',
-        'password' => 'required|max:255',
+        'n_code' => 'required|string|max:10',
+        'password' => 'required|string|max:255',
     ]);
 
     $user = User::where('n_code', $credentials['n_code'])->first();
@@ -46,72 +53,387 @@ Route::post('/login', function (Request $request) {
         return response()->json(['message' => 'Credentials not match'], 401);
     }
 
-    $abilities = $user->getApiTokenAbilities();
+    // #2238: the password was verified OUTSIDE the transaction. Remember the
+    // exact hash that was verified so the locked re-read inside the
+    // transaction can prove the credential did not change while this login
+    // waited for the user-row lock.
+    $userId = (int) $user->id;
+    $verifiedHash = (string) $user->password;
+
+    // #2138: write the expiry the client is told about. This is metadata —
+    // the Sanctum guard still ANDs `created_at + expiration`, so a farther
+    // `expires_at` cannot extend a token's life. `0` means "no guard expiry"
+    // (docs/agents/api-auth.md), and `now()->addMinutes(0)` would mint a
+    // token that is already dead, so it must stay NULL in that mode.
+    $expiration = (int) config('sanctum.expiration');
+    $expiresAt = $expiration > 0 ? now()->addMinutes($expiration) : null;
 
     // #1837: bound the live-token set per user. Mint first, then prune, so the
-    // token being returned can never be the one deleted.
+    // token being returned is never the one this transaction deletes.
     $cap = (int) config('sanctum.max_tokens_per_user', 10);
     if ($cap < 1) {
         $cap = 10; // blank/non-positive env value falls back to the default, never to "no cap"
     }
 
-    $newToken = DB::transaction(function () use ($user, $abilities, $cap) {
-        $newToken = $user->createToken('flutter-app', $abilities);
+    $minted = DB::transaction(function () use ($userId, $verifiedHash, $credentials, $cap, $expiresAt) {
+        // #2224: serialise mint+prune per user on the same users-row lock
+        // `User::setPrimaryUnit()` takes. Without it two concurrent logins
+        // prune against the same committed set and both commit, leaving more
+        // than $cap live tokens — and one login's prune can delete the token
+        // the other just returned. Inside the transaction, before minting:
+        // a lock taken after createToken guarantees nothing.
+        //
+        // #2238: re-read the holder under that lock before minting. The
+        // verification above is necessarily unlocked, so a password reset,
+        // deactivation or ability change that committed while this login
+        // waited for the lock must be seen here — otherwise the login mints a
+        // fresh 24h token for a credential/status that was just revoked. A
+        // fresh instance (not `refresh()`) is required: `getApiTokenAbilities()`
+        // walks relations that a refresh may keep cached on the loaded model.
+        // A null return is the "recheck failed" sentinel; the same generic 401
+        // is built OUTSIDE the transaction.
+        $fresh = User::withTrashed()->lockForUpdate()->find($userId);
 
-        // Keep the new token + the newest ($cap - 1) older ones. Ordered by
-        // `id`, not `created_at`: two logins in the same second share a
-        // timestamp. DO NOT chain ->skip() into ->delete() — an offset without
-        // a limit compiles to an unrestricted DELETE (see PostgresGrammar).
-        $cutoffId = $user->tokens()
+        if ($fresh === null
+            || $fresh->trashed()
+            || ! hash_equals($verifiedHash, (string) $fresh->password)
+            || $fresh->n_code !== $credentials['n_code']) {
+            return null;
+        }
+
+        // #2238: one snapshot from the LOCKED row feeds both the minted token
+        // and the response, so a demotion committed before the lock can never
+        // ship pre-lock abilities.
+        $abilities = $fresh->getApiTokenAbilities();
+
+        $newToken = $fresh->createToken('flutter-app', $abilities, $expiresAt);
+
+        // Keep the new token + the newest ($cap - 1) older ACTIVE ones.
+        // Ordered by `id`, not `created_at`: two logins in the same second
+        // share a timestamp. #2176: rotated/revoked rows are lineage kept for
+        // reuse detection and MUST NOT consume the live-token budget, so the
+        // cap query and the delete both filter `revoked_at IS NULL`; Sanctum's
+        // own prune is what eventually removes the history. DO NOT chain
+        // ->skip() into ->delete() — an offset without a limit compiles to an
+        // unrestricted DELETE (see PostgresGrammar).
+        $cutoffId = $fresh->tokens()
             ->where('id', '<', $newToken->accessToken->id)
+            ->whereNull('revoked_at')
             ->orderByDesc('id')
             ->skip($cap - 1)
             ->value('id');
 
         if ($cutoffId !== null) {
-            $user->tokens()->where('id', '<=', $cutoffId)->delete();
+            $fresh->tokens()
+                ->where('id', '<=', $cutoffId)
+                ->whereNull('revoked_at')
+                ->delete();
         }
 
-        return $newToken;
+        return ['token' => $newToken, 'abilities' => $abilities];
     });
 
-    return response()->json(['token' => $newToken->plainTextToken]);
-})->middleware('throttle:api-login');
+    if ($minted === null) {
+        // #2238: fixed message, only the user id — never the token, a hash,
+        // the Authorization header or the specific reason. The client gets
+        // the same silent generic 401 as any other failed credential.
+        Log::warning('api.login.recheck_failed', ['user_id' => $userId]);
+
+        return response()->json(['message' => 'Credentials not match'], 401);
+    }
+
+    // #2137: additive — the mobile client no longer has to probe endpoints to
+    // learn which modules it may show. `/api/me` remains the refresh path.
+    // #2138: the expiry metadata the client refreshes before (both null when
+    // `SANCTUM_TOKEN_EXPIRATION=0`).
+    return response()->json([
+        'token' => $minted['token']->plainTextToken,
+        'abilities' => $minted['abilities'],
+        'expires_at' => $expiresAt?->toISOString(),
+        'expires_in' => $expiresAt ? $expiration * 60 : null,
+    ]);
+})->middleware('throttle:api-login')->name('api.login');
 
 // Authenticated routes — global rate limit: 60 req/min
 Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     Route::get('/user', function (Request $request) {
-        return $request->user();
-    });
+        $user = $request->user();
 
-    // API logout — revoke ONLY the caller's current token (Issue #1071).
+        // API audit: `/api/user` must not expose the raw national identifier.
+        // Mask it with the same helper `/api/me` uses, so the two self-scoped
+        // payloads cannot drift apart again.
+        $user->n_code = $user->maskedNCode();
+
+        return $user;
+    })->name('api.user');
+
+    // Self-scoped capabilities (#2137). No ability, like `/user` and `/logout`:
+    // it describes the caller, never a resource. The Flutter client needs the
+    // token's abilities (Sanctum tokens are opaque) to decide which modules to
+    // show. Only `abilities` is exposed — raw roles/permissions would add
+    // exposure and drift without improving the client's gating decision.
+    Route::get('/me', function (Request $request) {
+        $user = $request->user();
+        $token = $user->currentAccessToken();
+
+        // `statefulApi()` reaches this closure with a `TransientToken` for
+        // session-cookie requests; it has no `abilities` property, so the
+        // helper rebuilds the same set a freshly minted token would carry
+        // (the #1071 logout lesson).
+        $abilities = TokenAbilities::resolve($token, $user);
+
+        // Mask only the middle of the national code (first 3 + last 2 visible).
+        // The same helper backs `/api/user`, so neither self-scoped endpoint
+        // can expose the raw code while the other masks it (API audit).
+        $maskedNCode = $user->maskedNCode();
+
+        return response()->json([
+            'id' => $user->id,
+            'name' => $user->name,
+            'n_code' => $maskedNCode,
+            'abilities' => $abilities,
+            'units' => $user->units()->get()->map(fn (Unit $unit) => [
+                'id' => $unit->id,
+                'name' => $unit->name,
+                'role' => $unit->pivot->getAttribute('role'),
+                // PDO/pgsql may hand back 't'/'f' strings, not booleans.
+                'is_primary' => filter_var($unit->pivot->getAttribute('is_primary'), FILTER_VALIDATE_BOOLEAN),
+            ])->values(),
+        ]);
+    })->name('api.me');
+
+    // API logout — close ONLY the caller's current session (Issue #1071;
+    // family soft-revocation under the user lock added by #2398; the
+    // session-cookie branch closes the web session since #2448).
     //
     // No ability, exactly like `/api/user` above: this is a self-scoped
-    // action (#1071), not a resource mutation. The revoke is conditional
-    // because `statefulApi()` is on, so a session-cookie request reaches the
-    // Sanctum guard as a `TransientToken`, which has no `delete()` method —
-    // an unconditional call is a 500. Deliberately scoped to the current
-    // token, never `tokens()->delete()`: web logout (#840) and admin reset
-    // (#1030) are separate decisions. A second call with the same token is
-    // 401 because the row is gone.
+    // action (#1071), not a resource mutation. A Bearer request reaches the
+    // Sanctum guard with a `PersonalAccessToken` and soft-revokes only that
+    // token's family: other devices keep their tokens, and the revoked rows
+    // remain as lineage for reuse detection. A session-cookie request reaches
+    // the guard through `statefulApi()` as a `TransientToken` with no token
+    // row, so it runs the same web logout sequence instead — activity log,
+    // display-name cache forget, web guard logout, session invalidate and
+    // token regeneration — and returns `204` with `Clear-Site-Data: "cache"`
+    // (#2448). Neither branch is a no-op and neither calls
+    // `tokens()->delete()`: web logout (#840) and admin reset (#1030) are
+    // separate decisions. Logout shares the `users → tokens` lock with
+    // refresh, so a concurrent refresh that already minted a successor in
+    // this family cannot escape logout (#2398/#2257). Rows are soft-revoked,
+    // never hard-deleted: a second call with the same token is 401 because
+    // `revoked_at` is set.
     Route::post('/logout', function (Request $request) {
         $token = $request->user()->currentAccessToken();
+        $headers = [];
 
-        if ($token instanceof PersonalAccessToken) {
-            $token->delete();
+        if ($token instanceof PersonalAccessToken && $token instanceof FamilyToken) {
+            ApiTokenFamilies::revokeSession($token);
+        } elseif ($request->hasSession()) {
+            $userId = Auth::guard('web')->id();
+
+            if ($userId) {
+                ActivityLogService::logout();
+                $request->session()->forget("user_{$userId}_display_name");
+            }
+
+            Auth::guard('web')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            $headers = [
+                'Clear-Site-Data' => '"cache"',
+            ];
         }
 
-        return response()->noContent();
-    });
+        return response()->noContent(204, $headers);
+    })->name('api.logout');
+
+    // API token refresh — rotate ONLY the caller's current token (Issue #2138,
+    // lineage/soft-revocation added by #2176).
+    //
+    // No ability, exactly like `/api/user` and `/api/logout` above: this is a
+    // self-scoped action, not a resource mutation. Rotation mints a NEW row
+    // and soft-revokes the old one (`rotated_at` + `revoked_at`) in a single
+    // transaction — mint first so a mint failure never leaves the caller
+    // tokenless. The old row is deliberately NOT deleted: it is the lineage
+    // record Sanctum needs to recognise a replay as reuse (#2176). In-place
+    // `expires_at` extension is not an option: the Sanctum guard ANDs
+    // `created_at + expiration`, so the old token dies at 24h regardless (see
+    // the corrected comment in `config/sanctum.php`).
+    //
+    // Refresh is allowed only in the final 60 minutes of the token's life, so
+    // a client has a bounded window to renew before its 401. Outside that
+    // window (too early) is 400; an expired or revoked token never reaches
+    // this closure because `auth:sanctum` rejects it with 401.
+    //
+    // The ACTIVE token count is unchanged: one mint + one soft-revoke, so the
+    // live set stays within `SANCTUM_MAX_TOKENS_PER_USER` while historical
+    // rows do not consume the cap. The new row inherits the old row's
+    // `family_id`, so a replay of the consumed token revokes this family only.
+    //
+    // Rotation takes a `SELECT … FOR UPDATE` on the caller's row and
+    // re-checks it before minting, so two concurrent refreshes of the same
+    // token cannot both succeed: the loser waits for the winner's commit,
+    // finds the row already revoked, and gets a 401 (#2168).
+    Route::post('/token/refresh', function (Request $request) {
+        $currentToken = $request->user()->currentAccessToken();
+
+        // `statefulApi()` sends a cookie-authenticated request through the
+        // Sanctum guard as a `TransientToken`, which has no row to rotate (and
+        // no `delete()` method). Reject it deliberately instead of 500-ing.
+        if (! $currentToken instanceof PersonalAccessToken) {
+            return response()->json(['message' => 'Token refresh requires a bearer token.'], 400);
+        }
+
+        $expiration = (int) config('sanctum.expiration');
+
+        // `SANCTUM_TOKEN_EXPIRATION=0` means tokens do not expire, so there is
+        // nothing to refresh and minting `now()->addMinutes(0)` would hand back
+        // a dead token.
+        if ($expiration <= 0) {
+            return response()->json(['message' => 'Token refresh is disabled because tokens do not expire.'], 400);
+        }
+
+        // The guard's hard cap is `created_at + expiration`; that is the
+        // token's real deadline, not the (metadata-only) `expires_at` column.
+        $currentExpiresAt = $currentToken->created_at->copy()->addMinutes($expiration);
+
+        if ($currentExpiresAt->greaterThan(now()->addHour())) {
+            return response()->json(['message' => 'Token can only be refreshed in the last 60 minutes of its life.'], 400);
+        }
+
+        $user = $request->user();
+
+        $newExpiresAt = now()->addMinutes($expiration);
+        $tokenId = (int) $currentToken->getKey();
+        $userId = (int) $user->getKey();
+
+        // Serialise rotation on exactly the caller's row. `auth:sanctum` read
+        // the token before this closure ran, but that read takes no lock: a
+        // concurrent refresh can rotate the same row before this one gets
+        // here. Lock + re-check is what turns that loser into a clean 401
+        // instead of a second live token (#2168).
+        DB::beginTransaction();
+
+        try {
+            // #2227: take the same users-row lock login takes (#2224) BEFORE
+            // locking the token row, so rotation and login's mint+prune
+            // serialise in the same `users → tokens` order. Without it the two
+            // paths still interleave: a concurrent login can prune against the
+            // pre-rotation set while this transaction mints outside its
+            // `id < L` cutoff, growing the live set past the cap.
+            DB::table('users')
+                ->where('id', $userId)
+                ->lockForUpdate()
+                ->value('id');
+
+            // #2238: rebuild abilities from the holder's CURRENT permissions
+            // (#1823) on a FRESH instance now that the users row is locked —
+            // never from the pre-lock model or the old token row. A demotion
+            // committed while this refresh waited for the lock is therefore
+            // what the rotated token carries. Reuse detection, the token-row
+            // re-check and prune below are deliberately unchanged.
+            //
+            // #2252: parity with login (#2238) — a holder that was deactivated
+            // while this request waited for the lock must not mint. The guard
+            // normally rejects a trashed user's token, but a token row that
+            // survived (or a request that already passed the guard) must end
+            // here instead of refreshing against a trashed account.
+            $freshUser = User::withTrashed()->find($userId);
+
+            if ($freshUser === null || $freshUser->trashed()) {
+                DB::rollBack();
+
+                return response()->json(['message' => 'Unauthenticated.'], 401);
+            }
+
+            $abilities = $freshUser->getApiTokenAbilities();
+
+            $locked = DB::table('personal_access_tokens')
+                ->where('id', $tokenId)
+                ->lockForUpdate()
+                ->first();
+
+            if ($locked === null) {
+                // Another refresh already rotated this token. Nothing has been
+                // written in this transaction yet, so a plain rollback is safe.
+                DB::rollBack();
+
+                return response()->json(['message' => 'Token has already been refreshed.'], 401);
+            }
+
+            $locked = (array) $locked;
+
+            if (($locked['revoked_at'] ?? null) !== null || ($locked['rotated_at'] ?? null) !== null) {
+                // The winner kept the row but revoked it; this request is the
+                // concurrency loser, not a reuse replay (reuse is rejected at
+                // the guard before this closure).
+                DB::rollBack();
+
+                return response()->json(['message' => 'Token has already been refreshed.'], 401);
+            }
+
+            $familyId = (string) $locked['family_id'];
+
+            $newToken = $freshUser->createToken('flutter-app', $abilities, $newExpiresAt);
+
+            // Inherit the lineage of the token being rotated. `family_id` is
+            // server-generated and not mass assignable, so force-fill it.
+            $newToken->accessToken->forceFill(['family_id' => $familyId])->save();
+
+            // Conditional soft-revoke of the locked row. `Model::delete()`
+            // reports success even when zero rows match, so use the query
+            // builder and require exactly one. Zero here means the row changed
+            // despite the lock; roll the fresh mint back rather than leave two
+            // live tokens or a broken lineage.
+            $revoked = DB::table('personal_access_tokens')
+                ->where('id', $tokenId)
+                ->whereNull('revoked_at')
+                ->update([
+                    'rotated_at' => now(),
+                    'revoked_at' => now(),
+                    'updated_at' => now(),
+                ]);
+
+            if ($revoked !== 1) {
+                DB::rollBack();
+
+                return response()->json(['message' => 'Token has already been refreshed.'], 401);
+            }
+
+            DB::commit();
+        } catch (Throwable $exception) {
+            DB::rollBack();
+
+            throw $exception;
+        }
+
+        // Audit after commit: this rotation is durable. Full reuse detection
+        // and family revocation live in the central Sanctum callback
+        // (`App\Support\ApiTokenFamilies`), not here.
+        Log::info('api.token.rotated', [
+            'token_id' => $tokenId,
+            'user_id' => $userId,
+        ]);
+
+        return response()->json([
+            'token' => $newToken->plainTextToken,
+            'expires_at' => $newExpiresAt->toISOString(),
+            'expires_in' => $expiration * 60,
+        ]);
+    })->name('api.token.refresh');
 
     // Unit API routes — ability:units:read (Issue #690)
     Route::middleware(['ability:units:read', 'role_or_permission:organization'])->group(function () {
         Route::get('/units', [UnitController::class, 'index']);
-        Route::get('/units/{unit}', [UnitController::class, 'show']);
+        Route::get('/units/{unit}', [UnitController::class, 'show'])
+            ->where('unit', '[0-9]{1,18}');
         Route::middleware(['abilities:units:write', 'role_or_permission:organization'])->group(function () {
             Route::post('/units', [UnitController::class, 'store']);
-            Route::put('/units/{unit}', [UnitController::class, 'update']);
-            Route::delete('/units/{unit}', [UnitController::class, 'destroy']);
+            Route::put('/units/{unit}', [UnitController::class, 'update'])
+                ->where('unit', '[0-9]{1,18}');
+            Route::delete('/units/{unit}', [UnitController::class, 'destroy'])
+                ->where('unit', '[0-9]{1,18}');
         });
     });
 
@@ -122,28 +444,90 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     });
 
     // Hardware API routes — ability:hardware:read (Issue #690)
+    //
+    // #2174: every `{hardware}`/`{audit}` segment is constrained to at most 18
+    // digits. Without it, a non-numeric path segment (e.g. `GET /api/hardware/export`)
+    // reaches implicit binding, PostgreSQL rejects the bigint comparison with
+    // SQLSTATE 22P02, and the response is a 500 instead of a clean 404. `{1,18}`
+    // (not `whereNumber`) also rejects 19+ digit ids, which would otherwise
+    // overflow bigint (22003) and still 500.
     Route::prefix('hardware')->middleware(['ability:hardware:read', 'role_or_permission:manage_hardware'])->group(function () {
         Route::get('/', [HardwareController::class, 'index']);
         Route::get('/stats', [HardwareController::class, 'stats']);
-        Route::get('/{hardware}', [HardwareController::class, 'show']);
+        Route::get('/{hardware}', [HardwareController::class, 'show'])->where('hardware', '[0-9]{1,18}');
 
         Route::middleware(['abilities:hardware:write', 'role_or_permission:manage_hardware'])->group(function () {
             Route::post('/', [HardwareController::class, 'store']);
-            Route::match(['put', 'patch'], '/{hardware}', [HardwareController::class, 'update']);
-            Route::delete('/{hardware}', [HardwareController::class, 'destroy']);
+            Route::match(['put', 'patch'], '/{hardware}', [HardwareController::class, 'update'])->where('hardware', '[0-9]{1,18}');
+            Route::delete('/{hardware}', [HardwareController::class, 'destroy'])->where('hardware', '[0-9]{1,18}');
             Route::post('/bulk-mark', [HardwareController::class, 'bulkMark']);
             Route::post('/bulk-delete', [HardwareController::class, 'bulkDelete']);
         });
 
         // Hardware Audit Trail
-        Route::get('/{hardware}/audits', [HardwareAuditController::class, 'index']);
-        Route::get('/{hardware}/audits/export', [HardwareAuditController::class, 'export']);
-        Route::get('/{hardware}/audits/{audit}', [HardwareAuditController::class, 'show']);
+        Route::get('/{hardware}/audits', [HardwareAuditController::class, 'index'])->where('hardware', '[0-9]{1,18}');
+        Route::get('/{hardware}/audits/export', [HardwareAuditController::class, 'export'])->where('hardware', '[0-9]{1,18}');
+        Route::get('/{hardware}/audits/{audit}', [HardwareAuditController::class, 'show'])
+            ->where('hardware', '[0-9]{1,18}')
+            ->where('audit', '[0-9]{1,18}');
 
         Route::middleware(['abilities:hardware:write', 'role_or_permission:manage_hardware'])->group(function () {
-            Route::post('/{hardware}/audits/{audit}/rollback', [HardwareAuditController::class, 'rollback']);
-            Route::post('/audits/{audit}/restore-record', [HardwareAuditController::class, 'restoreRecord']);
+            Route::post('/{hardware}/audits/{audit}/rollback', [HardwareAuditController::class, 'rollback'])
+                ->where('hardware', '[0-9]{1,18}')
+                ->where('audit', '[0-9]{1,18}');
+            Route::post('/audits/{audit}/restore-record', [HardwareAuditController::class, 'restoreRecord'])
+                ->where('audit', '[0-9]{1,18}');
         });
+    });
+
+    // Ticket API writes — abilities:tickets:write, no read ability required
+    // (issue #895). Every `permission:*` gate is unchanged from before.
+    //
+    // #2139: this group is registered BEFORE the read group below on purpose.
+    // `GET /tickets/target-units` and `GET /tickets/meta` would otherwise be
+    // swallowed by the earlier `GET /tickets/{ticket}` wildcard — the `user`
+    // role would get a 403 from the read gate and an admin a 404 from implicit
+    // binding, and neither route would ever reach its handler. `assignees` has
+    // an extra segment and does not collide. The write verbs on `/tickets/{ticket}`
+    // are unaffected because they match different methods than the read GET.
+    Route::middleware('abilities:tickets:write')->group(function () {
+        Route::get('/tickets/target-units', [TicketController::class, 'targetUnits'])
+            ->middleware('permission:create_ticket');
+        Route::get('/tickets/meta', [TicketController::class, 'meta'])
+            ->middleware('permission:create_ticket');
+        Route::post('/tickets', [TicketController::class, 'store'])
+            ->middleware('permission:create_ticket');
+        Route::put('/tickets/{ticket}', [TicketController::class, 'update'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::delete('/tickets/{ticket}', [TicketController::class, 'destroy'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::get('/tickets/{ticket}/assignees', [TicketController::class, 'assignees'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::post('/tickets/{ticket}/assign', [TicketController::class, 'assign'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::post('/tickets/{ticket}/accept', [TicketController::class, 'accept'])
+            ->middleware('permission:create_ticket')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::post('/tickets/{ticket}/complete', [TicketController::class, 'complete'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::post('/tickets/{ticket}/reject', [TicketController::class, 'reject'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        Route::post('/tickets/{ticket}/forward', [TicketController::class, 'forward'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}');
+        // #2140 — upload one attachment to an existing ticket. Creation-time
+        // files ride on POST /tickets under `create_ticket`; this repeatable
+        // path needs `manage_unit_tickets` + the caller's unit scope.
+        Route::post('/tickets/{ticket}/attachments', [TicketAttachmentController::class, 'store'])
+            ->middleware('permission:manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}')
+            ->name('api.tickets.attachments.store');
     });
 
     // Ticket API routes — reads: ability:tickets:read (Issue #690)
@@ -155,7 +539,7 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     // `abilities:tickets:write` and never `ability:tickets:read`, and every
     // write 403'd with "Invalid ability provided." while the same account
     // worked on the web UI (`routes/web.php` gates `tickets/new` on
-    // `create_ticket` alone). The writes have their own group below.
+    // `create_ticket` alone). The writes have their own group above.
     //
     // Only the redundant read ability came off. Every `permission:*` gate stays
     // exactly where it was, so no write becomes newly permitted — and each
@@ -164,55 +548,58 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
         Route::get('/tickets', [TicketController::class, 'index'])
             ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets');
         Route::get('/tickets/{ticket}', [TicketController::class, 'show'])
-            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets');
+            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets')
+            ->where('ticket', '[0-9]{1,18}');
         // Issue #1276 — the web download route sits behind `unit_context`,
         // which redirects a token-only (sessionless) request to
         // `/select-context`, so the app gets its own authenticated route.
         Route::get('/tickets/{ticket}/attachments/{attachment}', [TicketAttachmentController::class, 'show'])
             ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('attachment', '[0-9]{1,18}')
             ->name('api.tickets.attachments.download');
-    });
-
-    // Ticket API writes — abilities:tickets:write, no read ability required
-    // (issue #895). Every `permission:*` gate is unchanged from before.
-    Route::middleware('abilities:tickets:write')->group(function () {
-        Route::post('/tickets', [TicketController::class, 'store'])
-            ->middleware('permission:create_ticket');
-        Route::put('/tickets/{ticket}', [TicketController::class, 'update'])
-            ->middleware('permission:manage_unit_tickets');
-        Route::delete('/tickets/{ticket}', [TicketController::class, 'destroy'])
-            ->middleware('permission:manage_unit_tickets');
-        Route::post('/tickets/{ticket}/assign', [TicketController::class, 'assign'])
-            ->middleware('permission:manage_unit_tickets');
-        Route::post('/tickets/{ticket}/accept', [TicketController::class, 'accept'])
-            ->middleware('permission:create_ticket');
-        Route::post('/tickets/{ticket}/complete', [TicketController::class, 'complete'])
-            ->middleware('permission:manage_unit_tickets');
     });
 
     // Ticket Comments — reads: ability:tickets:read (Issue #690)
     Route::middleware('ability:tickets:read')->group(function () {
         Route::get('/tickets/{ticket}/comments', [TicketCommentController::class, 'index'])
-            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets');
+            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets')
+            ->where('ticket', '[0-9]{1,18}');
         Route::get('/tickets/{ticket}/comments/{comment}', [TicketCommentController::class, 'show'])
-            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets');
+            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('comment', '[0-9]{1,18}');
         Route::get('/tickets/{ticket}/comments/{comment}/reactions', [TicketCommentController::class, 'reactions'])
-            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets');
+            ->middleware('role_or_permission:view_assigned_tickets|view_all_tickets')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('comment', '[0-9]{1,18}');
     });
 
     // Ticket comment writes — abilities:tickets:write, no read ability
-    // required (issue #895). Every `permission:*` gate is unchanged from before.
+    // required (issue #895). Store/react stay on `create_ticket`; update and
+    // destroy accept `create_ticket|manage_unit_tickets` because the author
+    // rule lives in the controller (#2246) and #1867's manage-only holders
+    // must keep their access.
     Route::middleware('abilities:tickets:write')->group(function () {
         Route::post('/tickets/{ticket}/comments', [TicketCommentController::class, 'store'])
-            ->middleware('permission:create_ticket');
+            ->middleware('permission:create_ticket')
+            ->where('ticket', '[0-9]{1,18}');
         Route::match(['put', 'patch'], '/tickets/{ticket}/comments/{comment}', [TicketCommentController::class, 'update'])
-            ->middleware('permission:manage_unit_tickets');
+            ->middleware('role_or_permission:create_ticket|manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('comment', '[0-9]{1,18}');
         Route::delete('/tickets/{ticket}/comments/{comment}', [TicketCommentController::class, 'destroy'])
-            ->middleware('permission:manage_unit_tickets');
+            ->middleware('role_or_permission:create_ticket|manage_unit_tickets')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('comment', '[0-9]{1,18}');
         Route::post('/tickets/{ticket}/comments/{comment}/react', [TicketCommentController::class, 'react'])
-            ->middleware('permission:create_ticket');
+            ->middleware('permission:create_ticket')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('comment', '[0-9]{1,18}');
         Route::delete('/tickets/{ticket}/comments/{comment}/react', [TicketCommentController::class, 'unreact'])
-            ->middleware('permission:create_ticket');
+            ->middleware('permission:create_ticket')
+            ->where('ticket', '[0-9]{1,18}')
+            ->where('comment', '[0-9]{1,18}');
     });
 
     // Report API routes — ability:reports:read (Issue #690)
@@ -237,33 +624,51 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     // Todo API routes — ability:todos:read|todos:write (Issue #690), writes nested under abilities:todos:write (#837)
     Route::middleware(['ability:todos:read,todos:write', 'role_or_permission:calendar'])->group(function () {
         Route::get('/todos', [TodoController::class, 'index']);
-        Route::get('/todos/{todo}', [TodoController::class, 'show']);
+        Route::get('/todos/{todo}', [TodoController::class, 'show'])
+            ->where('todo', '[0-9]{1,18}');
 
         Route::middleware('abilities:todos:write')->group(function () {
             Route::post('/todos', [TodoController::class, 'store']);
-            Route::put('/todos/{todo}', [TodoController::class, 'update']);
-            Route::delete('/todos/{todo}', [TodoController::class, 'destroy']);
-            Route::post('/todos/{todo}/toggle-complete', [TodoController::class, 'toggleComplete']);
+            Route::put('/todos/{todo}', [TodoController::class, 'update'])
+                ->where('todo', '[0-9]{1,18}');
+            Route::delete('/todos/{todo}', [TodoController::class, 'destroy'])
+                ->where('todo', '[0-9]{1,18}');
+            Route::post('/todos/{todo}/toggle-complete', [TodoController::class, 'toggleComplete'])
+                ->where('todo', '[0-9]{1,18}');
         });
     });
 
     // HR API routes (Issue #223, #444) — ability:hr:read (Issue #690)
-    Route::prefix('hr')->middleware(['ability:hr:read', 'role_or_permission:view_hr_dashboard'])->group(function () {
-        // Org chart
-        Route::get('/org-chart', [OrgChartController::class, 'orgChart']);
-        Route::get('/org-chart/expandable', [OrgChartController::class, 'orgChartExpandable']);
-        Route::get('/org-chart/subtree/{unitId}', [OrgChartController::class, 'loadSubtree']);
+    //
+    // API audit: the group used to require `view_hr_dashboard` for every
+    // endpoint, which made `manage_org_chart` a dead permission on the API
+    // even though the web org chart accepts it (#1632). The org-chart reads
+    // now use the same ANY gate as the web route, while the dashboard-only
+    // surfaces (stats, personnel PII, analytics) stay on `view_hr_dashboard`.
+    // `hr:read` is minted for either permission (ApiAbilities::MAP), so the
+    // ability gate alone never widens access to `/hr/stats`.
+    Route::prefix('hr')->middleware('ability:hr:read')->group(function () {
+        // Org chart — `manage_org_chart|view_hr_dashboard` (ANY).
+        Route::middleware('role_or_permission:manage_org_chart|view_hr_dashboard')->group(function () {
+            Route::get('/org-chart', [OrgChartController::class, 'orgChart']);
+            Route::get('/org-chart/expandable', [OrgChartController::class, 'orgChartExpandable']);
+            Route::get('/org-chart/subtree/{unitId}', [OrgChartController::class, 'loadSubtree'])
+                ->where('unitId', '[0-9]{1,18}');
+        });
 
-        // Stats
-        Route::get('/stats', [HrStatsController::class, 'stats']);
-        Route::get('/vacancies', [HrStatsController::class, 'vacancies']);
-        Route::get('/personnel', [HrStatsController::class, 'personnel']);
-        Route::get('/personnel/{n_code}', [HrStatsController::class, 'personDetail']);
+        // Dashboard-only reads.
+        Route::middleware('role_or_permission:view_hr_dashboard')->group(function () {
+            // Stats
+            Route::get('/stats', [HrStatsController::class, 'stats']);
+            Route::get('/vacancies', [HrStatsController::class, 'vacancies']);
+            Route::get('/personnel', [HrStatsController::class, 'personnel']);
+            Route::get('/personnel/{n_code}', [HrStatsController::class, 'personDetail']);
 
-        // Analytics
-        Route::get('/analytics/headcount-trend', [HrAnalyticsController::class, 'headcountTrend']);
-        Route::get('/analytics/vacancy-trend', [HrAnalyticsController::class, 'vacancyTrend']);
-        Route::get('/analytics/staffing-ratio', [HrAnalyticsController::class, 'staffingRatio']);
+            // Analytics
+            Route::get('/analytics/headcount-trend', [HrAnalyticsController::class, 'headcountTrend']);
+            Route::get('/analytics/vacancy-trend', [HrAnalyticsController::class, 'vacancyTrend']);
+            Route::get('/analytics/staffing-ratio', [HrAnalyticsController::class, 'staffingRatio']);
+        });
     });
 
     // Notification API routes — Issue #690, split read/write per Issue #1002.
@@ -282,7 +687,8 @@ Route::middleware(['auth:sanctum', 'throttle:api-user'])->group(function () {
     });
 
     Route::middleware('abilities:notifications:write')->group(function () {
-        Route::post('/notifications/{id}/read', [NotificationController::class, 'markAsRead']);
+        Route::post('/notifications/{id}/read', [NotificationController::class, 'markAsRead'])
+            ->whereUuid('id');
         Route::post('/notifications/read-all', [NotificationController::class, 'markAllRead']);
     });
 

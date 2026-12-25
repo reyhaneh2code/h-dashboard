@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Exceptions\HardwareWriteException;
 use App\Exports\HardwareAuditsExport;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\UnitScopedRequest;
@@ -10,8 +11,11 @@ use App\Models\HardwareAudit;
 use App\Models\Person;
 use App\Observers\HardwareAuditObserver;
 use App\Rules\PerPage;
+use App\Rules\StrictInteger;
 use App\Services\HardwareAuditScope;
-use App\Support\ExcelCell;
+use App\Services\HardwareWriteService;
+use App\Support\ApiError;
+use App\Support\DatabaseSnapshot;
 use App\Support\HardwareAuditChange;
 use App\Support\JalaliDateFormatter;
 use Carbon\Carbon;
@@ -29,7 +33,8 @@ class HardwareAuditController extends Controller
      */
     public function index(UnitScopedRequest $request, Hardware $hardware): JsonResponse
     {
-        $this->assertAccessible($request, $hardware);
+        // Read path: out-of-scope is a 404 (API audit).
+        $this->assertAccessible($request, $hardware, read: true);
 
         // Issue #1777: these filters used to reach the query builder raw, so
         // `user_id=abc` raised 22P02 and `date_from=garbage` raised 22007 (both
@@ -58,12 +63,22 @@ class HardwareAuditController extends Controller
         // drops, so the SQL loses its LIMIT clause. 422 is the contract; the
         // `min()` stays as defence in depth. This endpoint's own cap is 50, so
         // the rule is parametrised to match it.
-        $request->validate(['per_page' => ['sometimes', new PerPage(50)]]);
+        // #2293: strict T4 contract — booleans/floats/decimal/exponent strings
+        // and arrays are a 422, not a silent fallback or clamp.
+        $request->validate(['per_page' => ['sometimes', new StrictInteger, new PerPage(50)]]);
         $perPage = min((int) $request->get('per_page', 20), 50);
-        $audits = $query->paginate($perPage);
+        $audits = $query->paginate($perPage)
+            // #2293: T4 links keep the caller's filters and window.
+            ->withQueryString();
 
         return response()->json([
             'data' => $audits->getCollection()->map(fn ($audit) => $this->transformAudit($audit))->all(),
+            'links' => [
+                'first' => $audits->url(1),
+                'last' => $audits->url($audits->lastPage()),
+                'prev' => $audits->previousPageUrl(),
+                'next' => $audits->nextPageUrl(),
+            ],
             'meta' => [
                 'current_page' => $audits->currentPage(),
                 'last_page' => $audits->lastPage(),
@@ -78,10 +93,11 @@ class HardwareAuditController extends Controller
      */
     public function show(UnitScopedRequest $request, Hardware $hardware, HardwareAudit $audit): JsonResponse
     {
-        $this->assertAccessible($request, $hardware);
+        // Read path: out-of-scope is a 404 (API audit).
+        $this->assertAccessible($request, $hardware, read: true);
 
         if ($audit->hardware_id !== $hardware->id) {
-            return response()->json(['message' => 'Audit not found for this hardware.'], 404);
+            return ApiError::notFound();
         }
 
         $audit->load('user.person:id,n_code,f_name,l_name');
@@ -99,7 +115,7 @@ class HardwareAuditController extends Controller
         $this->assertAccessible($request, $hardware);
 
         if ($audit->hardware_id !== $hardware->id) {
-            return response()->json(['message' => 'Audit not found for this hardware.'], 404);
+            return ApiError::notFound();
         }
 
         $allowed = (new Hardware)->getFillable();
@@ -143,6 +159,12 @@ class HardwareAuditController extends Controller
 
         // Parse the old value back to its original type
         $restoredValue = $this->parseValueForRestore($oldValue, $request->field);
+        if (! HardwareAuditChange::valueFitsField($request->field, $restoredValue)) {
+            return response()->json([
+                'message' => "The stored value for field '{$request->field}' cannot be restored.",
+            ], 422);
+        }
+        $accessibleIds = $request->accessibleIds();
 
         // Verify target unit is accessible when restoring n_code
         if ($request->field === 'n_code' && $restoredValue !== null) {
@@ -150,7 +172,6 @@ class HardwareAuditController extends Controller
             if (! $person) {
                 return response()->json(['message' => 'Person not found.'], 422);
             }
-            $accessibleIds = $request->accessibleIds();
             if (! in_array($person->u_id, $accessibleIds, true)) {
                 return response()->json(['message' => 'Cannot restore hardware to a person in an inaccessible unit.'], 403);
             }
@@ -166,27 +187,56 @@ class HardwareAuditController extends Controller
         // was written. bulk_delete rows store a sentinel in `new`, not a value.
         $guardApplies = $audit->action !== 'bulk_delete';
 
-        $outcome = DB::transaction(function () use ($hardware, $request, $restoredValue, $newValue, $rollbackChanges, $guardApplies): string {
-            $locked = Hardware::query()->whereKey($hardware->getKey())->lockForUpdate()->first();
+        try {
+            $outcome = DB::transaction(function () use ($hardware, $request, $restoredValue, $newValue, $rollbackChanges, $guardApplies, $accessibleIds): string {
+                $locked = Hardware::query()->whereKey($hardware->getKey())->lockForUpdate()->first();
 
-            if ($locked === null) {
-                return 'missing';
+                if ($locked === null) {
+                    return 'missing';
+                }
+
+                if ($guardApplies
+                    && ! HardwareAuditChange::storedValueMatches(
+                        $locked->getAttribute($request->field),
+                        $newValue,
+                        $request->field
+                    )) {
+                    return 'stale';
+                }
+
+                // #2419: lock the current owner (and, when restoring `n_code`,
+                // the destination) under the hardware lock for every field, not
+                // only `n_code`. The pre-check above and the snapshot at the
+                // top of this action are only fast paths; a transfer or
+                // re-point that commits in between must not let the rollback
+                // land on a record outside the caller's scope.
+                $currentNCode = (string) $locked->n_code;
+                $nCodes = [$currentNCode];
+                if ($request->field === 'n_code' && $restoredValue !== null) {
+                    $nCodes[] = (string) $restoredValue;
+                }
+
+                app(HardwareWriteService::class)->lockAccessiblePersons($nCodes, $accessibleIds, $currentNCode);
+
+                $locked->update([$request->field => $restoredValue]);
+
+                // Log the rollback as a new audit entry (same transaction).
+                app(HardwareAuditObserver::class)
+                    ->recordRollbackAudit($locked, $rollbackChanges, $request->user()?->id);
+
+                return 'ok';
+            });
+        } catch (HardwareWriteException $e) {
+            if ($e->forCurrentPerson) {
+                return response()->json(['message' => 'Hardware record not accessible.'], 403);
             }
 
-            if ($guardApplies
-                && HardwareAuditChange::storedForm($locked->getAttribute($request->field))
-                    !== HardwareAuditChange::storedForm($newValue)) {
-                return 'stale';
+            if ($e->reason === HardwareWriteException::PERSON_MISSING) {
+                return response()->json(['message' => 'Person not found.'], 422);
             }
 
-            $locked->update([$request->field => $restoredValue]);
-
-            // Log the rollback as a new audit entry (same transaction).
-            app(HardwareAuditObserver::class)
-                ->recordRollbackAudit($locked, $rollbackChanges, $request->user()?->id);
-
-            return 'ok';
-        });
+            return response()->json(['message' => 'Cannot restore hardware to a person in an inaccessible unit.'], 403);
+        }
 
         if ($outcome !== 'ok') {
             return response()->json([
@@ -243,6 +293,11 @@ class HardwareAuditController extends Controller
                 $change['new'],
                 $change['field']
             );
+            if (! HardwareAuditChange::valueFitsField($change['field'], $restoreData[$change['field']])) {
+                return response()->json([
+                    'message' => "The stored value for field '{$change['field']}' cannot be restored.",
+                ], 422);
+            }
         }
 
         if (empty($restoreData)) {
@@ -268,7 +323,15 @@ class HardwareAuditController extends Controller
         );
 
         try {
-            $hardware = DB::transaction(function () use ($restoreData, $rollbackChanges, $user): Hardware {
+            $hardware = DB::transaction(function () use ($restoreData, $rollbackChanges, $user, $request): Hardware {
+                // #2274: lock the referenced person before inserting so a
+                // concurrent PersonService::delete() either commits first
+                // (this fails) or sees the restored hardware and refuses.
+                $nCode = $restoreData['n_code'] ?? null;
+                if ($nCode !== null) {
+                    app(HardwareWriteService::class)->lockAccessiblePerson((string) $nCode, $request->accessibleIds());
+                }
+
                 $hardware = new Hardware;
                 $hardware->forceFill($restoreData)->save();
 
@@ -283,7 +346,15 @@ class HardwareAuditController extends Controller
                 if (DB::connection()->getDriverName() === 'pgsql') {
                     $seq = DB::selectOne("SELECT pg_get_serial_sequence('hardwares','id') as seq");
                     if ($seq && $seq->seq) {
-                        DB::statement('SELECT setval(?, (SELECT COALESCE(MAX(id), 0) FROM hardwares))', [$seq->seq]);
+                        // #2344 (F8): only advance, never rewind. A concurrent
+                        // create may have drawn a higher id from the sequence
+                        // that is still uncommitted (invisible to MAX(id));
+                        // setval(MAX) would then move the sequence backwards
+                        // and the next create would re-issue that id.
+                        DB::statement(
+                            'SELECT setval(?, GREATEST((SELECT COALESCE(MAX(id), 1) FROM hardwares), COALESCE(pg_sequence_last_value(?::regclass), 1)))',
+                            [$seq->seq, $seq->seq]
+                        );
                     }
                 }
 
@@ -304,6 +375,12 @@ class HardwareAuditController extends Controller
             // Caught OUTSIDE the transaction: catching inside would leave the
             // Postgres transaction aborted (25P02).
             return response()->json(['message' => 'This hardware record still exists — use rollback instead.'], 422);
+        } catch (HardwareWriteException $e) {
+            if ($e->reason === HardwareWriteException::PERSON_MISSING) {
+                return response()->json(['message' => 'Person not found.'], 422);
+            }
+
+            return response()->json(['message' => 'Cannot restore hardware to a person in an inaccessible unit.'], 403);
         }
 
         return response()->json([
@@ -318,7 +395,8 @@ class HardwareAuditController extends Controller
      */
     public function export(UnitScopedRequest $request, Hardware $hardware)
     {
-        $this->assertAccessible($request, $hardware);
+        // Read path: out-of-scope is a 404 (API audit).
+        $this->assertAccessible($request, $hardware, read: true);
 
         // Issue #1777: same raw filters as index() — validate before they
         // reach the typed columns, and bind dates as normalized literals.
@@ -354,12 +432,28 @@ class HardwareAuditController extends Controller
         }
 
         $format = strtolower($format);
-        $filename = "hardware-{$hardware->pc_name}-audits-".now()->format('Ymd-His');
+        // #2282: `pc_name` is user-controlled and Symfony's Content-Disposition
+        // builder rejects `/`, `\` and `%` (500). Sanitize it before it reaches
+        // the filename; an all-unsafe name falls back to a stable identifier.
+        $pcName = $this->safeFilenameSegment((string) $hardware->pc_name) ?: "hardware-{$hardware->id}";
+        $filename = "hardware-{$pcName}-audits-".now()->format('Ymd-His');
 
-        return Excel::download(
+        // #2345: the chunked OFFSET read needs one stable snapshot.
+        return DatabaseSnapshot::read(fn () => Excel::download(
             new HardwareAuditsExport($query, csv: $format === 'csv'),
             "{$filename}.{$format}"
-        );
+        ));
+    }
+
+    /**
+     * Keep Unicode letters/digits/marks plus simple filename punctuation and
+     * replace every other run with a single dash.
+     */
+    private function safeFilenameSegment(string $value): string
+    {
+        $sanitized = preg_replace('/[^\p{L}\p{M}\p{N}._ -]+/u', '-', $value) ?? '';
+
+        return trim($sanitized, ".- \t\n\r\0\x0B");
     }
 
     /**
@@ -414,7 +508,7 @@ class HardwareAuditController extends Controller
             'source' => $audit->source,
             'source_label' => $this->getSourceLabel($audit->source),
             'changes' => $audit->changes,
-            'created_at' => $audit->created_at?->toIso8601String(),
+            'created_at' => $audit->created_at?->toISOString(),
             'created_at_jalali' => JalaliDateFormatter::format($audit->created_at, 'Y/m/d H:i:s', null),
             'user' => $audit->user ? [
                 'id' => $audit->user->id,
@@ -476,46 +570,22 @@ class HardwareAuditController extends Controller
 
     /**
      * Parse value for restore (reverse of formatValueForDisplay).
+     *
+     * Kept as the API's named entry point; the field-aware implementation is
+     * shared with the Livewire mirror via HardwareAuditChange (#2380).
      */
-    protected function parseValueForRestore(string $displayValue, string $field): mixed
+    protected function parseValueForRestore(string|bool $displayValue, string $field): mixed
     {
-        // #1748: the audit trail stores ExcelCell::escape()'d strings; undo
-        // that before type parsing so the column gets the value that was
-        // stored, not the export-safe form. Must stay ahead of the JSON branch
-        // — a stored "=[...]" value is a plain string, not an array.
-        $displayValue = ExcelCell::unescape($displayValue);
-
-        if ($displayValue === '—') {
-            return null;
-        }
-        if ($displayValue === 'بله') {
-            return true;
-        }
-        if ($displayValue === 'خیر') {
-            return false;
-        }
-
-        // Try to parse as JSON for arrays
-        if (str_starts_with($displayValue, '[') || str_starts_with($displayValue, '{')) {
-            $decoded = json_decode($displayValue, true);
-            if (json_last_error() === JSON_ERROR_NONE) {
-                return $decoded;
-            }
-        }
-
-        // Handle numeric fields
-        $numericFields = ['ram', 'vlan', 'port'];
-        if (in_array($field, $numericFields, true) && is_numeric($displayValue)) {
-            return (int) $displayValue;
-        }
-
-        return $displayValue;
+        return HardwareAuditChange::parseStoredValue($displayValue, $field);
     }
 
     /**
      * Check if the hardware is within user's organizational scope.
+     *
+     * `$read` selects the API-audit status for an out-of-scope record: read
+     * endpoints answer 404, write endpoints keep the historical 403.
      */
-    private function assertAccessible(UnitScopedRequest $request, Hardware $hardware): void
+    private function assertAccessible(UnitScopedRequest $request, Hardware $hardware, bool $read = false): void
     {
         $user = $request->user();
         $accessibleIds = $request->accessibleIds();
@@ -525,6 +595,11 @@ class HardwareAuditController extends Controller
             : $hardware->person()->value('u_id');
 
         if (! $unitId || ! in_array($unitId, $accessibleIds)) {
+            if ($read) {
+                // #2287: out-of-scope reads are a generic 404 (no oracle).
+                abort(404);
+            }
+
             abort(403, 'Hardware record not accessible.');
         }
     }

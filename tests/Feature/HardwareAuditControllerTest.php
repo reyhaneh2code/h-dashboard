@@ -8,9 +8,11 @@ use App\Models\HardwareAudit;
 use App\Models\Person;
 use App\Models\Unit;
 use App\Models\User;
+use App\Support\JalaliDateFormatter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Session;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Spatie\Permission\Models\Permission;
 use Tests\Support\Concerns\InteractsWithTestSetup;
 use Tests\TestCase;
@@ -124,6 +126,69 @@ class HardwareAuditControllerTest extends TestCase
             ->assertJsonPath('data.id', $audit->id)
             ->assertJsonStructure(['data' => ['diff_summary', 'action_label', 'source_label']]);
         $this->assertIsArray($response->json('data.diff_summary'));
+    }
+
+    /**
+     * F07: audit `created_at` uses the canonical `toISOString()` wire format —
+     * UTC, `Z` suffix and microseconds. `created_at_jalali` is intentionally
+     * left untouched.
+     */
+    public function test_index_never_includes_diff_summary(): void
+    {
+        $this->hardware->update(['cpu' => 'Intel i7']);
+        $audit = HardwareAudit::where('hardware_id', $this->hardware->id)
+            ->where('action', 'updated')
+            ->firstOrFail();
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits", $token)->assertStatus(200);
+
+        $row = collect($response->json('data'))->firstWhere('id', $audit->id);
+        $this->assertIsArray($row);
+        $this->assertArrayNotHasKey('diff_summary', $row);
+    }
+
+    public function test_show_omits_diff_summary_when_the_audit_has_no_changes(): void
+    {
+        $audit = HardwareAudit::create([
+            'hardware_id' => $this->hardware->id,
+            'user_id' => $this->user->id,
+            'action' => 'updated',
+            'changes' => null,
+            'source' => 'web',
+        ]);
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits/{$audit->id}", $token)
+            ->assertStatus(200);
+
+        $this->assertArrayNotHasKey('diff_summary', $response->json('data'));
+    }
+
+    public function test_show_serializes_created_at_in_canonical_utc_microsecond_format(): void
+    {
+        $this->hardware->update(['cpu' => 'Intel i7']);
+        $audit = HardwareAudit::where('hardware_id', $this->hardware->id)
+            ->where('action', 'updated')
+            ->firstOrFail();
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits/{$audit->id}", $token)
+            ->assertOk();
+
+        $createdAt = (string) $response->json('data.created_at');
+
+        $this->assertMatchesRegularExpression(
+            '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/',
+            $createdAt,
+        );
+        $this->assertSame($audit->created_at->toISOString(), $createdAt);
+
+        // F07 scope: the Jalali presentation field must not change.
+        $this->assertSame(
+            JalaliDateFormatter::format($audit->created_at, 'Y/m/d H:i:s', null),
+            $response->json('data.created_at_jalali'),
+        );
     }
 
     public function test_index_omits_operator_ip_and_user_agent(): void
@@ -274,7 +339,8 @@ class HardwareAuditControllerTest extends TestCase
         ], $token);
 
         $response->assertStatus(200)
-            ->assertJsonPath('success', true);
+            ->assertJsonPath('success', true)
+            ->assertJsonPath('data.restored_value', 'خیر');
         $this->assertDatabaseHas('hardwares', [
             'id' => $this->hardware->id,
             'mark' => false,
@@ -342,6 +408,60 @@ class HardwareAuditControllerTest extends TestCase
         ]);
     }
 
+    public function test_rollback_n_code_rejects_missing_destination_person(): void
+    {
+        $original = $this->hardware->n_code;
+        $gone = Person::factory()->create(['u_id' => $this->unit->id]);
+        $this->hardware->update(['n_code' => $gone->n_code]);
+        $this->hardware->update(['n_code' => $original]);
+        $gone->delete();
+
+        $audit = HardwareAudit::where('hardware_id', $this->hardware->id)
+            ->where('action', 'updated')->latest('id')->firstOrFail();
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read', 'hardware:write']);
+        $response = $this->apiPost(
+            "/api/hardware/{$this->hardware->id}/audits/{$audit->id}/rollback",
+            ['field' => 'n_code'],
+            $token
+        );
+
+        $response->assertStatus(422)
+            ->assertJsonPath('message', 'Person not found.');
+        $this->assertDatabaseHas('hardwares', ['id' => $this->hardware->id, 'n_code' => $original]);
+        $this->assertDatabaseMissing('hardware_audits', [
+            'hardware_id' => $this->hardware->id,
+            'action' => 'rollback',
+        ]);
+    }
+
+    public function test_rollback_n_code_rejects_out_of_scope_destination_person(): void
+    {
+        $original = $this->hardware->n_code;
+        $otherUnit = Unit::factory()->create();
+        $outside = Person::factory()->create(['u_id' => $otherUnit->id]);
+        $this->hardware->update(['n_code' => $outside->n_code]);
+        $this->hardware->update(['n_code' => $original]);
+
+        $audit = HardwareAudit::where('hardware_id', $this->hardware->id)
+            ->where('action', 'updated')->latest('id')->firstOrFail();
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read', 'hardware:write']);
+        $response = $this->apiPost(
+            "/api/hardware/{$this->hardware->id}/audits/{$audit->id}/rollback",
+            ['field' => 'n_code'],
+            $token
+        );
+
+        $response->assertStatus(403)
+            ->assertJsonPath('message', 'Cannot restore hardware to a person in an inaccessible unit.');
+        $this->assertDatabaseHas('hardwares', ['id' => $this->hardware->id, 'n_code' => $original]);
+        $this->assertDatabaseMissing('hardware_audits', [
+            'hardware_id' => $this->hardware->id,
+            'action' => 'rollback',
+        ]);
+    }
+
     public function test_export_endpoint_returns_downloadable_file(): void
     {
         $this->hardware->update(['cpu' => 'Intel i9']);
@@ -362,6 +482,77 @@ class HardwareAuditControllerTest extends TestCase
         $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits/export?format=csv", $token);
 
         $response->assertStatus(200);
+    }
+
+    /**
+     * #2282: `pc_name` is user-controlled and may contain `/`, `\` or `%`,
+     * which Symfony's Content-Disposition builder rejects (500). The export
+     * filename must sanitize them instead of breaking the response.
+     *
+     * @return iterable<string, array{string}>
+     */
+    public static function unsafePcNameProvider(): iterable
+    {
+        yield 'slash' => ['PC/1'];
+        yield 'backslash' => ['PC\\1'];
+        yield 'percent' => ['PC%1'];
+        yield 'all unsafe' => ['PC/\\%1'];
+    }
+
+    #[DataProvider('unsafePcNameProvider')]
+    public function test_export_sanitizes_unsafe_pc_name_in_content_disposition(string $pcName): void
+    {
+        $this->hardware->update(['pc_name' => $pcName]);
+
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits/export?format=csv", $token);
+
+        $response->assertStatus(200);
+        $disposition = (string) $response->headers->get('content-disposition');
+        $this->assertStringContainsString('attachment', $disposition);
+        $this->assertStringContainsString('hardware-PC-1-audits-', $disposition);
+        $this->assertStringNotContainsString('/', $disposition);
+        $this->assertStringNotContainsString('\\', $disposition);
+        $this->assertStringNotContainsString('%', $disposition);
+    }
+
+    public function test_export_preserves_safe_pc_name_in_filename(): void
+    {
+        $token = $this->createTokenForUser($this->user, ['hardware:read']);
+        $response = $this->apiGet("/api/hardware/{$this->hardware->id}/audits/export?format=csv", $token);
+
+        $response->assertStatus(200);
+        $this->assertStringContainsString(
+            'hardware-TEST-PC-001-audits-',
+            (string) $response->headers->get('content-disposition')
+        );
+    }
+
+    /**
+     * #2174: non-numeric `{hardware}` segments must 404 from the route
+     * constraint instead of reaching bigint implicit binding (500).
+     */
+    public function test_non_numeric_hardware_id_returns_404_on_audit_routes(): void
+    {
+        $token = $this->createTokenForUser($this->user, ['hardware:read', 'hardware:write']);
+
+        $this->apiGet('/api/hardware/export/audits', $token)->assertNotFound();
+        $this->apiGet('/api/hardware/export/audits/export', $token)->assertNotFound();
+        $this->apiGet("/api/hardware/export/audits/{$this->hardware->id}", $token)->assertNotFound();
+        $this->apiPost("/api/hardware/export/audits/{$this->hardware->id}/rollback", [], $token)->assertNotFound();
+        // 20 digits: passes `whereNumber` but overflows bigint (22003) — must also 404.
+        $this->apiGet('/api/hardware/99999999999999999999/audits', $token)->assertNotFound();
+    }
+
+    public function test_non_numeric_audit_id_returns_404(): void
+    {
+        $token = $this->createTokenForUser($this->user, ['hardware:read', 'hardware:write']);
+
+        $this->apiGet("/api/hardware/{$this->hardware->id}/audits/abc", $token)->assertNotFound();
+        $this->apiGet("/api/hardware/{$this->hardware->id}/audits/99999999999999999999", $token)->assertNotFound();
+        $this->apiPost("/api/hardware/{$this->hardware->id}/audits/abc/rollback", [], $token)->assertNotFound();
+        $this->apiPost('/api/hardware/audits/abc/restore-record', [], $token)->assertNotFound();
+        $this->apiPost('/api/hardware/audits/99999999999999999999/restore-record', [], $token)->assertNotFound();
     }
 
     public function test_restore_record_recreates_deleted_hardware(): void

@@ -23,7 +23,7 @@ uses(TestCase::class, RefreshDatabase::class, InteractsWithTestSetup::class, Int
 /**
  * Seed a small but REAL graph: a unit tree, a person in a unit, a user
  * bound to that person, a ticket with a comment, and the rows that hang on
- * them. The full restore has to empty all 32 tables and fill them again —
+ * them. The full restore has to empty all 37 tables and fill them again —
  * with the foreign keys switched on — so the graph is what proves the
  * ordering.
  *
@@ -160,7 +160,7 @@ test('a full backup restores every table without a foreign key error', function 
     $result = app(RestoreService::class)->restoreArchive($archive->path);
 
     expect($result->full)->toBeTrue();
-    expect($result->tables)->toHaveCount(32);
+    expect($result->tables)->toHaveCount(37);
 
     // Every table holds exactly what the file carried.
     foreach ($manifest['tables'] as $entry) {
@@ -207,7 +207,7 @@ test('an archive that carries only some tables is refused as a full backup', fun
     $entries = $this->backupZipEntries($archive->path);
 
     // Two tables make the archive a FULL backup — but a full backup has to
-    // carry all 32 of them. The name carries a random suffix: the backup
+    // carry all 37 of them. The name carries a random suffix: the backup
     // directory is shared by the parallel test workers, and a fixed name
     // would let one worker overwrite another one's archive.
     $partial = $this->backupMakeZip(
@@ -238,6 +238,27 @@ test('a full backup of an empty database restores cleanly', function () {
     foreach (app(TableRegistry::class)->tables() as $table) {
         expect(DB::table($table)->count())->toBe(0);
     }
+});
+
+test('a full restore can be applied twice with the same archive', function () {
+    seedBackupGraph();
+
+    $archive = app(BackupService::class)->exportAll();
+    $manifest = $this->backupZipJson($archive->path, 'manifest.json');
+    $expectedRows = array_sum(array_column($manifest['tables'], 'rows'));
+
+    $first = app(RestoreService::class)->restoreArchive($archive->path);
+    $second = app(RestoreService::class)->restoreArchive($archive->path);
+
+    $unitsRows = collect($manifest['tables'])->firstWhere('table', 'units')['rows'];
+
+    expect($first->full)->toBeTrue()
+        ->and($second->full)->toBeTrue()
+        ->and($first->rowCount)->toBe($expectedRows)
+        ->and($second->rowCount)->toBe($expectedRows)
+        ->and(DB::table('units')->count())->toBe($unitsRows)
+        ->and(DB::table('hardwares')->where('n_code', '1234567890')->count())->toBe(1)
+        ->and(DB::table('hardware_audits')->where('user_id', 1001)->count())->toBe(1);
 });
 
 test('a full restore leaves the sequences ready for the next create', function () {
@@ -284,6 +305,63 @@ test('a full restore inserts a table larger than one chunk', function () {
         ->where('hardware_id', $graph['hardware']->id)
         ->where('user_id', 1001)
         ->count())->toBe(1);
+});
+
+test('a full restore refuses an archive whose table rows do not match the manifest count', function () {
+    seedBackupGraph();
+
+    $archive = app(BackupService::class)->exportAll();
+    $entries = $this->backupZipEntries($archive->path);
+    $users = json_decode($entries['users.json'], true, 512, JSON_THROW_ON_ERROR);
+
+    expect($users)->not->toBeEmpty();
+    array_pop($users);
+    $entries['users.json'] = json_encode($users, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+    $tampered = $this->backupMakeZip(
+        storage_path('app/private/backup/tampered-row-count-'.Str::random(8).'.zip'),
+        $entries
+    );
+
+    $before = DB::table('users')->count();
+    $caught = null;
+
+    try {
+        app(RestoreService::class)->restoreArchive($tampered);
+    } catch (BackupValidationException $e) {
+        $caught = $e;
+    }
+
+    expect($caught)->toBeInstanceOf(BackupValidationException::class);
+    expect($caught->getMessage())->toContain('users');
+    expect(DB::table('users')->count())->toBe($before);
+});
+
+test('a full restore accepts an older manifest without per-table row counts', function () {
+    seedBackupGraph();
+
+    $archive = app(BackupService::class)->exportAll();
+    $entries = $this->backupZipEntries($archive->path);
+    $manifest = $this->backupZipJson($archive->path, 'manifest.json');
+
+    // Pre-count manifests listed table names only; no row-count metadata.
+    $entries['manifest.json'] = json_encode([
+        'version' => 1,
+        'exported_at' => $manifest['exported_at'],
+        'app_version' => $manifest['app_version'],
+        'tables' => array_column($manifest['tables'], 'table'),
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+    $legacy = $this->backupMakeZip(
+        storage_path('app/private/backup/legacy-manifest-'.Str::random(8).'.zip'),
+        $entries
+    );
+
+    $result = app(RestoreService::class)->restoreArchive($legacy);
+
+    expect($result->full)->toBeTrue();
+    expect($result->tables)->toHaveCount(37);
+    expect(DB::table('users')->where('id', 1001)->count())->toBe(1);
 });
 
 test('a full backup accepts a parent in a later chunk and rejects a missing one', function () {

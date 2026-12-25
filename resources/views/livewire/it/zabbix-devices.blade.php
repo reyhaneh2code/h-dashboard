@@ -15,6 +15,17 @@ return new class extends Component
     use Toast;
     use WithPagination;
 
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route gate
+     * (`role_or_permission:manage_zabbix`) does not run on `/livewire/update`,
+     * so `devices()` — rendered from `with()` — stayed readable after a
+     * mid-session revoke. `boot()` re-authorizes on mount AND hydrate.
+     */
+    public function boot(): void
+    {
+        $this->authorize('manage_zabbix');
+    }
+
     // ── form state ──
     public string $name = '';
 
@@ -126,6 +137,14 @@ return new class extends Component
             $this->min = $this->min ?? -85;
             $this->max = $this->max ?? -45;
         }
+    }
+
+    /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updatedSearch(): void
+    {
+        $this->resetPage();
     }
 
     /** با تعویض نوع دستگاه، محدوده پیش‌فرض گیج را پیشنهاد می‌دهد. */

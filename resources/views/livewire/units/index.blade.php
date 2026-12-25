@@ -22,6 +22,19 @@ return new class extends Component
     use Toast;
     use WithPagination;
 
+    /**
+     * Issue #2288 (#2265 audit, findings 1 and 2): #975 deliberately left
+     * `mount()` ungated because every WRITE re-checked `organization`. The
+     * audit showed the READ/render path (`units()`, the dropdown computeds,
+     * and `toggleTicketCapability`) had no re-authorization at all, so a
+     * mid-session revoke kept the open tab readable. `boot()` runs on mount
+     * AND hydrate, before every public method and render.
+     */
+    public function boot(): void
+    {
+        $this->authorize('organization');
+    }
+
     public $name;
 
     public $description;
@@ -86,13 +99,9 @@ return new class extends Component
 
     public function mount(): void
     {
-        // Issue #975: deliberately NOT gated (the plan marks it optional). The
-        // route gate already covers the initial page load, and everything
-        // reachable from here without a write — `units()`, the modal-gated
-        // dropdown computeds, the `parentUnits` computed below — is filtered
-        // through `accessibleUnitIds()`. What this component must never do is
-        // WRITE without `organization`, and all four mutators now check it
-        // themselves.
+        // Issue #2288: the read path is now gated in `boot()` (`organization`).
+        // This mount stays lean — no second gate call here, `mount()` only
+        // seeds the level logic once `boot()` has authorized the request.
         $this->determineUserLevel();
     }
 
@@ -324,6 +333,14 @@ return new class extends Component
         return UnitType::whereIn('id', $allowedUnitTypeIds)->orderBy('id')->get();
     }
 
+    /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updatedSearch(): void
+    {
+        $this->resetPage();
+    }
+
     public function updatedUnitTypeId($value): void
     {
         $this->reset(['province_id', 'region_id', 'parent_id']);
@@ -476,7 +493,11 @@ return new class extends Component
             // #1246: validated only where it can be written. Hiding the input
             // in Blade is not the guard — the server must ignore the payload
             // for a non-base unit.
-            'population' => $this->isBaseUnitType() ? 'nullable|integer|min:0' : 'nullable',
+            // #2330 (audit #2266 F-8 a): `unit_populations.population` is a PG
+            // `integer` (max 2147483647); without the cap an extra digit was
+            // accepted, the unit committed, and the population INSERT threw a
+            // DB overflow (500) outside the guarded unit write.
+            'population' => $this->isBaseUnitType() ? 'nullable|integer|min:0|max:2147483647' : 'nullable',
         ];
 
         if ($this->userUnitLevel === 'ministry') {
@@ -573,20 +594,6 @@ return new class extends Component
 
                 return;
             }
-
-            // #817: descendant-cycle guard, parity with UnitController::update.
-            // #1737: structural variant — an inactive descendant still counts,
-            // and this surface must not drift from the API's forbidden set.
-            // editingId is now #[Locked], but the check is still load-bearing:
-            // a client can re-parent a unit under its own descendant.
-            if ($this->editingId) {
-                $forbiddenIds = Unit::structuralDescendantIds($this->editingId)->push($this->editingId)->all();
-                if (in_array((int) $this->parent_id, array_map('intval', $forbiddenIds), true)) {
-                    $this->error('نمی‌توان واحد را زیرمجموعه خودش یا یکی از زیرمجموعه‌هایش قرار داد.');
-
-                    return;
-                }
-            }
         }
 
         $data = [
@@ -614,17 +621,62 @@ return new class extends Component
             );
         }
 
-        $unit = null;
+        $created = ! $this->editingId;
+        $populationChanged = false;
 
         try {
-            if ($this->editingId) {
-                $unit = Unit::findOrFail($this->editingId);
-                $unit->update($data);
-                $this->success("واحد '{$this->name}' به‌روزرسانی شد");
-            } else {
-                $unit = Unit::create($data);
-                $this->success("واحد '{$this->name}' ایجاد شد");
-            }
+            // #2330 (audit #2266 F6): the unit write and the population write
+            // are ONE transaction. `UnitReparentService::update()` opens a
+            // nested transaction (a savepoint), so the edit path still takes
+            // the hierarchy lock while the population write stays inside the
+            // same commit boundary as the unit row. A failing population write
+            // rolls the unit back — and on create, a retry cannot duplicate it.
+            $unit = \Illuminate\Support\Facades\DB::transaction(function () use ($data, &$populationChanged): Unit {
+                if ($this->editingId) {
+                    $unit = Unit::findOrFail($this->editingId);
+                    // #2273 (audit #2266 F-02): the descendant-cycle guard and the
+                    // parent write are one locked transaction in the shared
+                    // service (same as UnitController::update), so a concurrent
+                    // opposite reparent cannot close a cycle in the window. The
+                    // structural/inactive-descendant rule (#817/#1737) lives there.
+                    // #2384: the locked service also re-checks fresh scope, region
+                    // and root authorization; pass the authenticated actor.
+                    $actor = auth()->user();
+                    $unit = app(\App\Services\UnitReparentService::class)->update(
+                        $unit,
+                        $data,
+                        $actor instanceof \App\Models\User ? $actor : null,
+                    );
+                } else {
+                    $unit = Unit::create($data);
+                }
+
+                // Only a stored unit may own a population row; the closure
+                // runs after the unit row exists, in the same transaction.
+                $populationChanged = $this->syncPopulation($unit);
+
+                return $unit;
+            });
+
+            $this->success($created
+                ? "واحد '{$this->name}' ایجاد شد"
+                : "واحد '{$this->name}' به‌روزرسانی شد");
+        } catch (\App\Exceptions\UnitCycleException $e) {
+            $this->error('نمی‌توان واحد را زیرمجموعه خودش یا یکی از زیرمجموعه‌هایش قرار داد.', position: 'toast-bottom');
+
+            return;
+        } catch (\App\Exceptions\UnitParentMissingException $e) {
+            $this->error('واحد والد دیگر وجود ندارد.', position: 'toast-bottom');
+
+            return;
+        } catch (\App\Exceptions\UnitWriteScopeException $e) {
+            $this->error(match ($e->reason) {
+                \App\Exceptions\UnitWriteScopeException::REGION => 'منطقه انتخاب‌شده خارج از محدوده دسترسی شماست.',
+                \App\Exceptions\UnitWriteScopeException::ROOT => 'ایجاد یا انتقال واحد به سطح ریشه فقط توسط مدیر سیستم مجاز است.',
+                default => 'شما مجاز به انجام این عملیات روی این واحد نیستید.',
+            }, position: 'toast-bottom');
+
+            return;
         } catch (\Exception $e) {
             // #1707: a failed write must leave the modal open with the user's
             // input, and must not reach the success tail (population write,
@@ -640,11 +692,11 @@ return new class extends Component
             return;
         }
 
-        // Only a stored unit may own a population row. The catch above
-        // returns, so a failed save cannot reach this line: `$unit` is a
-        // persisted Unit here (this used to be an `$unit !== null` guard, but
-        // after the early return that check is statically always true).
-        $this->syncPopulation($unit);
+        // #2330: bump only AFTER the transaction committed, so a rolled-back
+        // population write never invalidates the map cache for nothing.
+        if ($populationChanged) {
+            app(\App\Services\CacheInvalidationServiceInterface::class)->increment('disease_maps');
+        }
 
         app(\App\Services\AccessService::class)->clearAllCaches();
 
@@ -662,35 +714,25 @@ return new class extends Component
      * An empty value deletes ONLY `now()->year` (decision ب) — older rows are
      * the historical record and are never touched.
      */
-    private function syncPopulation(Unit $unit): void
+    private function syncPopulation(Unit $unit): bool
     {
         if (! $this->isBaseUnitType()) {
-            return;
+            return false;
         }
 
-        $year = now()->year;
         $empty = $this->population === null || $this->population === '';
 
-        if ($empty) {
-            $changed = \App\Models\UnitPopulation::query()
-                ->where('unit_id', $unit->id)
-                ->where('year', $year)
-                ->delete() > 0;
-        } else {
-            $row = \App\Models\UnitPopulation::query()->updateOrCreate(
-                ['unit_id' => $unit->id, 'year' => $year],
-                ['population' => (int) $this->population],
-            );
-            $changed = $row->wasRecentlyCreated || $row->wasChanged();
-        }
-
-        // `UnitPopulation` has no model events and the map caches aggregates
-        // under `disease_maps`, so this write has to invalidate it explicitly.
-        // (If a model event ever starts bumping it, delete this line — not the
-        // guard above.)
-        if ($changed) {
-            app(\App\Services\CacheInvalidationServiceInterface::class)->increment('disease_maps');
-        }
+        // #2330 (audit #2266 F6): delegated to the shared service, which
+        // upserts atomically on the `(unit_id, year)` unique index — a
+        // concurrent first-population save no longer dies with 23505. The
+        // cache bump for `disease_maps` lives in `saveUnit()` after commit:
+        // `UnitPopulation` has no model events, and a rolled-back write must
+        // not invalidate the map cache.
+        return app(\App\Services\UnitPopulationService::class)->sync(
+            $unit,
+            now()->year,
+            $empty ? null : (int) $this->population,
+        );
     }
 
     public function determineRegionId()
@@ -776,7 +818,30 @@ return new class extends Component
         // the org tree while reporting a green toast. The counts, not this
         // component, decide what blocks: `UnitDeletionService` is shared with
         // `UnitController::destroy()` so the two surfaces cannot disagree.
-        $impact = app(UnitDeletionService::class)->impact($unit);
+        //
+        // #2272 (audit #2266 F-01): `delete()` counts and deletes in one
+        // transaction with the unit row locked. A write that commits while the
+        // delete is in flight is either counted here (refusal) or rejected by
+        // its foreign key after the delete commits — the old window between
+        // the count and the delete that silently NULLed / CASCADEd a row is
+        // closed.
+        try {
+            $actor = auth()->user();
+            $impact = app(UnitDeletionService::class)->delete(
+                $unit,
+                $actor instanceof \App\Models\User ? $actor : null,
+            );
+        } catch (\App\Exceptions\UnitWriteScopeException $e) {
+            $this->error('شما مجاز به انجام این عملیات روی این واحد نیستید.', position: 'toast-bottom');
+
+            return;
+        } catch (\Throwable $e) {
+            report($e);
+            $this->error('حذف واحد انجام نشد؛ هم‌زمان تغییری در اطلاعات آن رخ داد. دوباره تلاش کنید.', position: 'toast-bottom');
+            app(\App\Services\AccessService::class)->clearAllCaches();
+
+            return;
+        }
 
         if (! $impact->isClear()) {
             $this->error($this->describeImpact($impact), position: 'toast-bottom');
@@ -784,23 +849,7 @@ return new class extends Component
             return;
         }
 
-        try {
-            $unit->delete();
-            $this->warning("$unit->name حذف شد ", 'با موفقیت', position: 'toast-bottom');
-        } catch (\Exception $e) {
-            // Honest scope of this catch: the counts above cover all five
-            // RESTRICT FKs — `units_parent_fk`, `tickets_unit_fk`,
-            // `disease_cases.unit_id` / `subject_unit_id` and
-            // `unit_populations.unit_id` — so this catch only covers the window
-            // between the count and this delete for those five. The six
-            // non-RESTRICT tables do NOT raise here: a `persons` / `todos` /
-            // `user_units` row landing in that same window still produces a
-            // successful delete with the green toast above. READ COMMITTED does
-            // not close that race, and this issue does not claim it does.
-            // Closing it needs a decision about serialising unit deletes;
-            // until then the counts narrow the window, they do not remove it.
-            $this->error('حذف واحد انجام نشد؛ هم‌زمان تغییری در اطلاعات آن رخ داد. دوباره تلاش کنید.', position: 'toast-bottom');
-        }
+        $this->warning("$unit->name حذف شد ", 'با موفقیت', position: 'toast-bottom');
 
         app(\App\Services\AccessService::class)->clearAllCaches();
     }
@@ -933,6 +982,11 @@ return new class extends Component
 
     public function toggleTicketCapability($unitId): void
     {
+        // Issue #2288 (#2265 audit, finding 2): the page itself is gated by
+        // `organization` on `/units`; revoking it must stop this write even on
+        // an open tab (`/livewire/update` runs no route middleware).
+        $this->authorize('organization');
+
         if (! auth()->user()->can('manage_unit_tickets')) {
             $this->error('شما مجوز مدیریت تیکت‌ها را ندارید.', position: 'toast-bottom');
 

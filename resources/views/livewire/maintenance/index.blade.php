@@ -19,6 +19,18 @@ return new class extends Component
     use Toast;
     use WithPagination;
 
+    /**
+     * Issue #2288 (#2265 audit, finding 1): the route gate
+     * (`role_or_permission:manage_hardware`) does not run on
+     * `/livewire/update`, so `schedules()` — rendered from `with()` — stayed
+     * readable after a mid-session revoke. `boot()` re-authorizes on mount AND
+     * hydrate, before every public method and render.
+     */
+    public function boot(): void
+    {
+        $this->authorize('manage_hardware');
+    }
+
     public string $title = '';
 
     public string $frequency = 'monthly';
@@ -40,6 +52,14 @@ return new class extends Component
     public bool $showHelpModal = false;
 
     private const SORTABLE_COLUMNS = ['id', 'title', 'frequency', 'next_due_at'];
+
+    /**
+     * A filter change starts a new result set (issue #1024's contract).
+     */
+    public function updatedSearch(): void
+    {
+        $this->resetPage();
+    }
 
     public function cancelEdit(): void
     {
@@ -133,35 +153,54 @@ return new class extends Component
             'unitId' => 'required|exists:units,id',
         ]);
 
-        $schedule = MaintenanceSchedule::findOrFail($this->editingId);
-
-        // Both halves matter: the loaded record must be in scope (else a scoped
-        // user edits another unit's row) AND the submitted unit must be in
-        // scope (else the same user relocates a row across the boundary).
-        if (! $this->assertScheduleInScope($schedule)) {
-            return;
-        }
-
-        if (! $this->assertSubmittedUnitInScope()) {
-            return;
-        }
-
         try {
-            $payload = [
-                'title' => $this->title,
-                'frequency' => $this->frequency,
-                'recurrence_interval' => $this->recurrenceInterval,
-                'unit_id' => $this->unitId,
-            ];
+            // Issue #2302: `maintenance:generate-due` mutates a due schedule
+            // under a per-schedule `FOR UPDATE` row lock. Reading and updating
+            // here without the same lock lets this editor overwrite the cron's
+            // committed `next_due_at` with a value computed from a stale
+            // snapshot. Take the same lock first, then build the payload — the
+            // next due date is anchored on the locked row, never on what was
+            // visible before the lock holder committed.
+            $updated = \Illuminate\Support\Facades\DB::transaction(function (): bool {
+                $schedule = MaintenanceSchedule::query()
+                    ->whereKey($this->editingId)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-            // ویرایش عنوان/واحد نباید ساعت زمان‌بندی را بازنشانی کند؛ فقط تغییر
-            // واقعی دوره یا فاصله، محاسبهٔ مجدد را تحریک می‌کند (#1706).
-            if ($this->frequency !== $schedule->frequency
-                || $this->recurrenceInterval !== $schedule->recurrence_interval) {
-                $payload['next_due_at'] = $this->calculateNextDue($schedule->created_at?->day);
+                // Both halves matter: the locked record must be in scope (else a
+                // scoped user edits another unit's row) AND the submitted unit
+                // must be in scope (else the same user relocates a row across
+                // the boundary).
+                if (! $this->assertScheduleInScope($schedule)) {
+                    return false;
+                }
+
+                if (! $this->assertSubmittedUnitInScope()) {
+                    return false;
+                }
+
+                $payload = [
+                    'title' => $this->title,
+                    'frequency' => $this->frequency,
+                    'recurrence_interval' => $this->recurrenceInterval,
+                    'unit_id' => $this->unitId,
+                ];
+
+                // ویرایش عنوان/واحد نباید ساعت زمان‌بندی را بازنشانی کند؛ فقط تغییر
+                // واقعی دوره یا فاصله، محاسبهٔ مجدد را تحریک می‌کند (#1706).
+                if ($this->frequency !== $schedule->frequency
+                    || $this->recurrenceInterval !== $schedule->recurrence_interval) {
+                    $payload['next_due_at'] = $this->calculateNextDue($schedule->created_at?->day);
+                }
+
+                $schedule->update($payload);
+
+                return true;
+            });
+
+            if (! $updated) {
+                return;
             }
-
-            $schedule->update($payload);
 
             $this->success("«{$this->title}» بروزرسانی شد", 'با موفقیت', position: 'toast-bottom');
             $this->cancelEdit();
@@ -352,9 +391,13 @@ return new class extends Component
 
     private function calculateNextDue(?int $anchorDay = null): \Carbon\CarbonInterface
     {
+        // Issue #2147: the scheduler fires at 03:00 (`dailyAt('03:00')`), so
+        // the daily/weekly preview must land on that clock time. Anchoring on
+        // `now()` (e.g. 14:37) made the 03:00 run treat the first occurrence
+        // as not yet due and slip it a whole day.
         return match ($this->frequency) {
-            'daily' => now()->addDays($this->recurrenceInterval),
-            'weekly' => now()->addWeeks($this->recurrenceInterval),
+            'daily' => now()->addDays($this->recurrenceInterval)->setTime(3, 0),
+            'weekly' => now()->addWeeks($this->recurrenceInterval)->setTime(3, 0),
             'monthly' => $this->nextMonthlyDue($this->recurrenceInterval, $anchorDay),
             default => $this->nextMonthlyDue(1, $anchorDay),
         };

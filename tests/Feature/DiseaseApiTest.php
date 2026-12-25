@@ -143,11 +143,58 @@ class DiseaseApiTest extends TestCase
             ->assertJsonValidationErrors('disease');
     }
 
+    public function test_disease_stats_accepts_a_numeric_string_disease_id(): void
+    {
+        $disease = Disease::factory()->create();
+
+        // Query-string values are always strings: `"12"` must stay valid.
+        $this->apiGet("/api/gis/disease-stats?disease={$disease->id}", $this->tokenFor())
+            ->assertOk()
+            ->assertJsonStructure(['cases', 'population', 'rate', 'suppressed']);
+    }
+
+    public function test_disease_stats_rejects_a_non_numeric_disease(): void
+    {
+        $this->apiGet('/api/gis/disease-stats?disease=abc', $this->tokenFor())
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('disease');
+    }
+
+    public function test_disease_stats_rejects_a_decimal_disease(): void
+    {
+        $this->apiGet('/api/gis/disease-stats?disease=12.5', $this->tokenFor())
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('disease');
+    }
+
+    public function test_disease_endpoints_validate_the_org_scope_unit_id(): void
+    {
+        $disease = Disease::factory()->create();
+        $token = $this->tokenFor();
+
+        $this->apiGet("/api/gis/disease-stats?disease={$disease->id}&unit_id=abc", $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('unit_id');
+        $this->apiGet("/api/gis/disease-stats?disease={$disease->id}&unit_id=12.5", $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('unit_id');
+        $this->apiGet("/api/gis/disease-stats?disease={$disease->id}&unit_id=999999", $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('unit_id');
+
+        $this->apiGet("/api/gis/disease-map?disease={$disease->id}&unit_id=999999", $token)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors('unit_id');
+    }
+
     public function test_disease_stats_accepts_an_inactive_disease(): void
     {
         ['unit' => $unit] = $this->createUserWithUnit(['map']);
         $inactive = Disease::factory()->create(['is_active' => false]);
-        $this->caseOn('2026-04-01', $unit, $inactive);
+
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day), $unit, $inactive);
+        }
 
         $response = $this->apiGet(
             "/api/gis/disease-stats?disease={$inactive->id}&from=1405/01/01&to=1405/12/29",
@@ -155,7 +202,8 @@ class DiseaseApiTest extends TestCase
         );
 
         $response->assertOk();
-        $this->assertSame(1, $response->json('cases'));
+        $this->assertSame(5, $response->json('cases'));
+        $this->assertFalse($response->json('suppressed'));
     }
 
     public function test_disease_stats_rejects_an_impossible_jalali_date(): void
@@ -192,16 +240,23 @@ class DiseaseApiTest extends TestCase
 
         // 1404/12/29 — the day before the current Persian year.
         $this->caseOn('2026-03-20', $unit, $disease);
-        // 1405/01/01 and 1405/12/29 — first and last day of the year.
-        $this->caseOn('2026-03-21', $unit, $disease);
-        $this->caseOn('2027-03-20', $unit, $disease);
+        // 1405/01/01..05 and 1405/12/25..29 — first and last days of the
+        // current year. Each month cell has >= MIN_CELL cases so the annual
+        // total stays exact under the unit x Jalali month rule (#2438).
+        foreach (range(21, 25) as $day) {
+            $this->caseOn(sprintf('2026-03-%02d', $day), $unit, $disease);
+        }
+        foreach (range(16, 20) as $day) {
+            $this->caseOn(sprintf('2027-03-%02d', $day), $unit, $disease);
+        }
         // 1406/01/01 — the day after.
         $this->caseOn('2027-03-21', $unit, $disease);
 
         $response = $this->apiGet("/api/gis/disease-stats?disease={$disease->id}", $token);
 
         $response->assertOk();
-        $this->assertSame(2, $response->json('cases'));
+        $this->assertSame(10, $response->json('cases'));
+        $this->assertFalse($response->json('suppressed'));
     }
 
     public function test_disease_stats_filters_by_the_requested_range(): void
@@ -210,10 +265,14 @@ class DiseaseApiTest extends TestCase
         $token = $this->tokenForUnit($unit);
         $disease = Disease::factory()->create();
 
-        // 1405/01/10, 1405/01/15 and 1405/01/20.
+        // Five cases inside Farvardin 1405 (1405/01/01..01/31) and two out.
+        $this->caseOn('2026-03-21', $unit, $disease);
         $this->caseOn('2026-03-30', $unit, $disease);
+        $this->caseOn('2026-04-01', $unit, $disease);
         $this->caseOn('2026-04-04', $unit, $disease);
         $this->caseOn('2026-04-09', $unit, $disease);
+        $this->caseOn('2026-03-20', $unit, $disease);
+        $this->caseOn('2026-04-21', $unit, $disease);
 
         $response = $this->apiGet(
             "/api/gis/disease-stats?disease={$disease->id}&from=1405/01/11&to=1405/01/19",
@@ -221,7 +280,8 @@ class DiseaseApiTest extends TestCase
         );
 
         $response->assertOk();
-        $this->assertSame(1, $response->json('cases'));
+        $this->assertSame(5, $response->json('cases'));
+        $this->assertFalse($response->json('suppressed'));
     }
 
     public function test_disease_stats_empty_scope_is_zero_and_null(): void
@@ -236,7 +296,7 @@ class DiseaseApiTest extends TestCase
 
         $response->assertOk();
         $this->assertSame(
-            ['cases' => 0, 'population' => null, 'rate' => null],
+            ['cases' => 0, 'population' => null, 'rate' => null, 'suppressed' => false],
             $response->json()
         );
     }
@@ -338,6 +398,18 @@ class DiseaseApiTest extends TestCase
         $this->caseOn('2026-04-03', $unitQ1, $disease, $root);
         $this->caseOn('2026-04-04', $unitProvince, $disease, $root);
         $this->caseOn('2026-04-05', $unitUnmapped, $disease, $root);
+        // Province P's fallback sums C1 + C2 + its direct row. Each of those
+        // unit-month cells is >= MIN_CELL (#2438), so the 15-case total stays
+        // exact; Q1 (1) and the unmapped row (1) stay suppressed.
+        foreach (['2026-04-06', '2026-04-07', '2026-04-08', '2026-04-09'] as $day) {
+            $this->caseOn($day, $unitC1, $disease, $root);
+        }
+        foreach (['2026-04-10', '2026-04-11', '2026-04-12', '2026-04-13'] as $day) {
+            $this->caseOn($day, $unitC2, $disease, $root);
+        }
+        foreach (['2026-04-14', '2026-04-15', '2026-04-16', '2026-04-17'] as $day) {
+            $this->caseOn($day, $unitProvince, $disease, $root);
+        }
 
         DB::table('unit_populations')->insert([
             ['unit_id' => $unitC1->id, 'year' => 2026, 'population' => 1000, 'created_at' => now(), 'updated_at' => now()],
@@ -436,13 +508,17 @@ class DiseaseApiTest extends TestCase
         // both counties plus the province's own direct row.
         $this->assertArrayHasKey($fixture['regions']['p']->id, $features);
         $this->assertSame('province', $features[$fixture['regions']['p']->id]['properties']['level']);
-        $this->assertSame(3, $features[$fixture['regions']['p']->id]['properties']['cases']);
+        $this->assertSame(15, $features[$fixture['regions']['p']->id]['properties']['cases']);
         $this->assertArrayNotHasKey($fixture['regions']['c1']->id, $features);
         $this->assertArrayNotHasKey($fixture['regions']['c2']->id, $features);
 
         // Q has complete county coverage → counties, no province feature.
         $this->assertSame('county', $features[$fixture['regions']['q1']->id]['properties']['level']);
+        $this->assertNull($features[$fixture['regions']['q1']->id]['properties']['cases']);
+        $this->assertTrue($features[$fixture['regions']['q1']->id]['properties']['suppressed']);
         $this->assertSame('county', $features[$fixture['regions']['q2']->id]['properties']['level']);
+        $this->assertSame(0, $features[$fixture['regions']['q2']->id]['properties']['cases']);
+        $this->assertFalse($features[$fixture['regions']['q2']->id]['properties']['suppressed']);
         $this->assertArrayNotHasKey($fixture['regions']['q']->id, $features);
 
         $this->assertSame('mixed', $response->json('meta.level'));
@@ -455,7 +531,7 @@ class DiseaseApiTest extends TestCase
 
         foreach ($this->mapFor($fixture)->json('features') as $feature) {
             $this->assertSame(
-                ['level', 'region_id', 'name', 'cases', 'population', 'rate', 'class'],
+                ['level', 'region_id', 'name', 'cases', 'population', 'rate', 'class', 'suppressed'],
                 array_keys($feature['properties'])
             );
             $this->assertSame('region:'.$feature['properties']['region_id'], $feature['id']);
@@ -471,18 +547,23 @@ class DiseaseApiTest extends TestCase
         $p = $features[$fixture['regions']['p']->id]['properties'];
         $this->assertSame(1000, $p['population']);
         // JSON drops the `.0`, so compare numerically (plan's test note).
-        $this->assertEquals(30.0, $p['rate']);
+        $this->assertEquals(150.0, $p['rate']);
         $this->assertNotNull($p['class']);
+        $this->assertFalse($p['suppressed']);
 
         $q1 = $features[$fixture['regions']['q1']->id]['properties'];
         $this->assertSame(0, $q1['population']);
+        $this->assertNull($q1['cases']);
         $this->assertNull($q1['rate']);
         $this->assertNull($q1['class']);
+        $this->assertTrue($q1['suppressed']);
 
         $q2 = $features[$fixture['regions']['q2']->id]['properties'];
+        $this->assertSame(0, $q2['cases']);
         $this->assertNull($q2['population']);
         $this->assertNull($q2['rate']);
         $this->assertNull($q2['class']);
+        $this->assertFalse($q2['suppressed']);
     }
 
     public function test_region_geometry_keeps_islands_and_unwraps_single_parts(): void
@@ -544,7 +625,7 @@ class DiseaseApiTest extends TestCase
 
         foreach ($response->json('features') as $feature) {
             $this->assertSame([], array_diff(array_keys($feature['properties']), [
-                'level', 'region_id', 'name', 'cases', 'population', 'rate', 'class',
+                'level', 'region_id', 'name', 'cases', 'population', 'rate', 'class', 'suppressed',
             ]));
         }
     }
@@ -555,13 +636,9 @@ class DiseaseApiTest extends TestCase
 
         $response = $this->mapFor($fixture);
 
-        $this->assertSame(1, $response->json('meta.unmapped_cases'));
-
-        $totalCases = 0;
-        foreach ($response->json('features') as $feature) {
-            $totalCases += $feature['properties']['cases'];
-        }
-        $this->assertSame(4, $totalCases);
+        // One unmapped case is in the suppression range (1..4).
+        $this->assertNull($response->json('meta.unmapped_cases'));
+        $this->assertTrue($response->json('meta.unmapped_suppressed'));
     }
 
     public function test_region_map_validates_zoom_and_bbox(): void
@@ -593,11 +670,16 @@ class DiseaseApiTest extends TestCase
         $this->assertCount(0, $response->json('features'));
         $this->assertSame('none', $response->json('meta.level'));
         $this->assertSame(0, $response->json('meta.unmapped_cases'));
+        $this->assertFalse($response->json('meta.unmapped_suppressed'));
     }
 
     public function test_region_map_renders_only_in_scope_regions_and_falls_back(): void
     {
         $fixture = $this->scopedRegionFixture();
+
+        foreach (range(1, 4) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day + 2), $fixture['units']['unitC1'], $fixture['disease'], $fixture['root']);
+        }
 
         $response = $this->mapFor($fixture);
         $features = $this->featuresByRegion($response);
@@ -607,10 +689,11 @@ class DiseaseApiTest extends TestCase
         // C2 is out of scope → no county layer for P.
         $this->assertSame([$p->id], array_keys($features));
         $this->assertSame('province', $features[$p->id]['properties']['level']);
-        $this->assertSame(1, $features[$p->id]['properties']['cases']);
+        $this->assertSame(5, $features[$p->id]['properties']['cases']);
         $this->assertSame('province', $response->json('meta.level'));
         $this->assertSame(1, $response->json('meta.fallback_provinces'));
         $this->assertSame(0, $response->json('meta.unmapped_cases'));
+        $this->assertFalse($response->json('meta.unmapped_suppressed'));
         // Out-of-scope province and county are never enumerated.
         $this->assertArrayNotHasKey($fixture['regions']['z']->id, $features);
         $this->assertArrayNotHasKey($fixture['regions']['z1']->id, $features);
@@ -745,16 +828,18 @@ class DiseaseApiTest extends TestCase
             $this->assertSame('Point', $feature['geometry']['type']);
             $this->assertSame('unit', $feature['properties']['level']);
             $this->assertSame(
-                ['level', 'unit_id', 'name', 'cases'],
+                ['level', 'unit_id', 'name', 'cases', 'suppressed'],
                 array_keys($feature['properties'])
             );
             $this->assertSame('unit:'.$feature['properties']['unit_id'], $feature['id']);
             $byId[$feature['properties']['unit_id']] = $feature['properties'];
         }
 
-        // Units without cases are present with 0 so the layer never looks empty.
+        // Units without cases stay exact 0; single-case units are suppressed.
         $this->assertSame(0, $byId[$fixture['units']['houseC']->id]['cases']);
-        $this->assertSame(1, $byId[$fixture['units']['houseA']->id]['cases']);
+        $this->assertFalse($byId[$fixture['units']['houseC']->id]['suppressed']);
+        $this->assertNull($byId[$fixture['units']['houseA']->id]['cases']);
+        $this->assertTrue($byId[$fixture['units']['houseA']->id]['suppressed']);
         $this->assertSame([(float) 48.5, (float) 36.5], $features[0]['geometry']['coordinates']);
     }
 
@@ -820,8 +905,10 @@ class DiseaseApiTest extends TestCase
         $this->assertSame(0, $response->json('meta.classes'));
         $this->assertSame(0, $response->json('meta.fallback_provinces'));
         // 4 in-scope cases (the inactive unit is outside the scope); only
-        // houseA (1) and houseB (1) sit on a marker.
-        $this->assertSame(2, $response->json('meta.unmapped_cases'));
+        // houseA (1) and houseB (1) sit on a marker, so the 2 unmapped cases
+        // are in the suppression range.
+        $this->assertNull($response->json('meta.unmapped_cases'));
+        $this->assertTrue($response->json('meta.unmapped_suppressed'));
     }
 
     public function test_unit_map_never_leaks_pii(): void
@@ -836,10 +923,59 @@ class DiseaseApiTest extends TestCase
 
         foreach ($response->json('features') as $feature) {
             $this->assertSame(
-                ['level', 'unit_id', 'name', 'cases'],
+                ['level', 'unit_id', 'name', 'cases', 'suppressed'],
                 array_keys($feature['properties'])
             );
         }
+    }
+
+    public function test_unit_map_suppresses_small_cells_and_keeps_zero_and_min_cell_exact(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+        $this->ensureUnitType(1, 'ستاد');
+
+        $houseK = $this->baseUnit($root, null, 'House K');
+        $houseOne = $this->baseUnit($root, null, 'House One');
+        $houseZero = $this->baseUnit($root, null, 'House Zero');
+        $nonBase = Unit::factory()->create([
+            'name' => 'Non-base',
+            'parent_id' => $root->id,
+            'unit_type_id' => 1,
+            'is_active' => true,
+        ]);
+
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day), $houseK, $disease, $root);
+            $this->caseOn(sprintf('2026-04-0%d', $day), $nonBase, $disease, $root);
+        }
+        $this->caseOn('2026-04-06', $houseOne, $disease, $root);
+
+        $response = $this->mapFor([
+            'disease' => $disease,
+            'token' => $token,
+        ], ['zoom' => 9, 'from' => '1405/01/01', 'to' => '1405/01/31']);
+
+        $response->assertOk();
+
+        $byUnit = [];
+        foreach ($response->json('features') as $feature) {
+            $byUnit[$feature['properties']['unit_id']] = $feature['properties'];
+        }
+
+        $this->assertSame(5, $byUnit[$houseK->id]['cases']);
+        $this->assertFalse($byUnit[$houseK->id]['suppressed']);
+        $this->assertNull($byUnit[$houseOne->id]['cases']);
+        $this->assertTrue($byUnit[$houseOne->id]['suppressed']);
+        $this->assertSame(0, $byUnit[$houseZero->id]['cases']);
+        $this->assertFalse($byUnit[$houseZero->id]['suppressed']);
+        $this->assertArrayNotHasKey($nonBase->id, $byUnit);
+
+        // Five non-base cases stay exact and unsuppressed in meta.
+        $this->assertSame(5, $response->json('meta.unmapped_cases'));
+        $this->assertFalse($response->json('meta.unmapped_suppressed'));
     }
 
     // ---------------------------------------------------------------------
@@ -902,8 +1038,8 @@ class DiseaseApiTest extends TestCase
         DB::table('disease_cases')->insert([
             'patient_id' => $patient->id,
             'disease_id' => $fixture['disease']->id,
-            'unit_id' => $fixture['units']['houseA']->id,
-            'subject_unit_id' => $fixture['units']['houseA']->id,
+            'unit_id' => $fixture['units']['houseC']->id,
+            'subject_unit_id' => $fixture['units']['houseC']->id,
             'diagnosed_at' => '2026-04-10',
             'recorded_at' => '2026-04-10',
             'fields' => '{}',
@@ -914,15 +1050,569 @@ class DiseaseApiTest extends TestCase
         $this->assertSame($first, $this->mapFor($fixture, ['zoom' => 9])->json());
 
         // A model event bumps the namespace, so the next read sees the new case.
-        $this->caseOn('2026-04-11', $fixture['units']['houseA'], $fixture['disease']);
+        $this->caseOn('2026-04-11', $fixture['units']['houseC'], $fixture['disease']);
 
         $third = $this->mapFor($fixture, ['zoom' => 9])->json();
 
         $this->assertNotSame($first, $third);
 
-        $houseA = collect($third['features'])
-            ->firstWhere('id', 'unit:'.$fixture['units']['houseA']->id);
+        $houseC = collect($third['features'])
+            ->firstWhere('id', 'unit:'.$fixture['units']['houseC']->id);
 
-        $this->assertSame(3, $houseA['properties']['cases']);
+        $this->assertNull($houseC['properties']['cases']);
+        $this->assertTrue($houseC['properties']['suppressed']);
+    }
+
+    public function test_disease_stats_suppresses_small_cells_and_keeps_zero_and_min_cell_exact(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($unit);
+
+        DB::table('unit_populations')->insert([
+            'unit_id' => $unit->id,
+            'year' => 2026,
+            'population' => 1000,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $one = Disease::factory()->create();
+        $this->caseOn('2026-04-01', $unit, $one);
+
+        $response = $this->apiGet(
+            "/api/gis/disease-stats?disease={$one->id}&from=1405/01/01&to=1405/01/31",
+            $token
+        );
+        $response->assertOk();
+        $this->assertSame([
+            'cases' => null,
+            'population' => 1000,
+            'rate' => null,
+            'suppressed' => true,
+        ], $response->json());
+
+        $five = Disease::factory()->create();
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day), $unit, $five);
+        }
+
+        $response = $this->apiGet(
+            "/api/gis/disease-stats?disease={$five->id}&from=1405/01/01&to=1405/01/31",
+            $token
+        );
+        $response->assertOk();
+        $this->assertSame(5, $response->json('cases'));
+        $this->assertEquals(50.0, $response->json('rate'));
+        $this->assertFalse($response->json('suppressed'));
+
+        $zero = Disease::factory()->create();
+        $response = $this->apiGet(
+            "/api/gis/disease-stats?disease={$zero->id}&from=1405/01/01&to=1405/01/31",
+            $token
+        );
+        $response->assertOk();
+        $this->assertSame(0, $response->json('cases'));
+        $this->assertEquals(0.0, $response->json('rate'));
+        $this->assertFalse($response->json('suppressed'));
+    }
+
+    public function test_region_map_suppresses_small_cells_and_excludes_their_rates_from_breaks(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $province = $this->region('province', null, $this->boundary($this->square(48, 36, 49, 37)));
+        $small = $this->region('county', $province, $this->boundary($this->square(48, 36, 48.5, 36.5)));
+        $large = $this->region('county', $province, $this->boundary($this->square(48.5, 36, 49, 36.5)));
+
+        $smallUnit = $this->baseUnit($root, $small, 'Small base');
+        $largeUnit = $this->baseUnit($root, $large, 'Large base');
+
+        $this->caseOn('2026-04-01', $smallUnit, $disease, $root);
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day), $largeUnit, $disease, $root);
+        }
+
+        DB::table('unit_populations')->insert([
+            ['unit_id' => $smallUnit->id, 'year' => 2026, 'population' => 1000, 'created_at' => now(), 'updated_at' => now()],
+            ['unit_id' => $largeUnit->id, 'year' => 2026, 'population' => 1000, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+
+        $response = $this->mapFor([
+            'disease' => $disease,
+            'token' => $token,
+        ], ['zoom' => 8, 'from' => '1405/01/01', 'to' => '1405/01/31']);
+
+        $response->assertOk();
+        $features = $this->featuresByRegion($response);
+
+        $smallProps = $features[$small->id]['properties'];
+        $this->assertNull($smallProps['cases']);
+        $this->assertNull($smallProps['rate']);
+        $this->assertNull($smallProps['class']);
+        $this->assertTrue($smallProps['suppressed']);
+        $this->assertSame(1000, $smallProps['population']);
+
+        $largeProps = $features[$large->id]['properties'];
+        $this->assertSame(5, $largeProps['cases']);
+        $this->assertEquals(50.0, $largeProps['rate']);
+        $this->assertFalse($largeProps['suppressed']);
+        $this->assertNotNull($largeProps['class']);
+
+        // The suppressed small cell's would-be rate (10.0) must not enter
+        // the quantile scale; only the large cell's 50.0 does.
+        $this->assertEquals([50.0], $response->json('meta.breaks'));
+        $this->assertSame(0, $response->json('meta.unmapped_cases'));
+        $this->assertFalse($response->json('meta.unmapped_suppressed'));
+    }
+
+    public function test_combined_map_and_stats_do_not_reveal_a_suppressed_unit_by_subtraction(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $large = $this->baseUnit($root, null, 'Large base');
+        $small = $this->baseUnit($root, null, 'Small base');
+
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day), $large, $disease, $root);
+        }
+        $this->caseOn('2026-04-06', $small, $disease, $root);
+
+        $map = $this->mapFor([
+            'disease' => $disease,
+            'token' => $token,
+        ], ['zoom' => 9, 'from' => '1405/01/01', 'to' => '1405/01/31']);
+
+        $map->assertOk();
+
+        $byUnit = [];
+        foreach ($map->json('features') as $feature) {
+            $byUnit[$feature['properties']['unit_id']] = $feature['properties'];
+        }
+
+        $this->assertSame(5, $byUnit[$large->id]['cases']);
+        $this->assertFalse($byUnit[$large->id]['suppressed']);
+        $this->assertNull($byUnit[$small->id]['cases']);
+        $this->assertTrue($byUnit[$small->id]['suppressed']);
+
+        $stats = $this->apiGet(
+            "/api/gis/disease-stats?disease={$disease->id}&from=1405/01/01&to=1405/01/31",
+            $token
+        );
+        $stats->assertOk();
+
+        // Total = 6 (5 + 1). An exact total would let `total - disclosed 5`
+        // disclose the suppressed unit as 1; complementary suppression hides
+        // the total too while keeping the per-unit map threshold at K=5.
+        $this->assertNull($stats->json('cases'));
+        $this->assertNull($stats->json('rate'));
+        $this->assertTrue($stats->json('suppressed'));
+    }
+
+    public function test_one_day_window_matches_the_whole_jalali_month(): void
+    {
+        ['unit' => $unit] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($unit);
+        $disease = Disease::factory()->create();
+
+        // Five cases in Farvardin 1405 and one in Ordibehesht 1405.
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-0%d', $day), $unit, $disease);
+        }
+        $this->caseOn('2026-05-01', $unit, $disease);
+
+        $oneDayStats = $this->apiGet(
+            "/api/gis/disease-stats?disease={$disease->id}&from=1405/01/15&to=1405/01/15",
+            $token
+        );
+        $wholeMonthStats = $this->apiGet(
+            "/api/gis/disease-stats?disease={$disease->id}&from=1405/01/01&to=1405/01/31",
+            $token
+        );
+        $otherMonthStats = $this->apiGet(
+            "/api/gis/disease-stats?disease={$disease->id}&from=1405/02/01&to=1405/02/31",
+            $token
+        );
+
+        $oneDayStats->assertOk();
+        $wholeMonthStats->assertOk();
+        $otherMonthStats->assertOk();
+        $this->assertSame($wholeMonthStats->json(), $oneDayStats->json());
+        $this->assertSame(5, $oneDayStats->json('cases'));
+        $this->assertNotSame($wholeMonthStats->json(), $otherMonthStats->json());
+
+        $fixture = ['disease' => $disease, 'token' => $token];
+        $oneDayMap = $this->mapFor($fixture, [
+            'zoom' => 9,
+            'from' => '1405/01/15',
+            'to' => '1405/01/15',
+        ]);
+        $wholeMonthMap = $this->mapFor($fixture, [
+            'zoom' => 9,
+            'from' => '1405/01/01',
+            'to' => '1405/01/31',
+        ]);
+
+        $oneDayMap->assertOk();
+        $wholeMonthMap->assertOk();
+        $this->assertSame($wholeMonthMap->json(), $oneDayMap->json());
+    }
+
+    public function test_unit_map_unmapped_cases_suppress_a_small_unit_when_bbox_hides_all_markers(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $large = $this->baseUnit($root, null, 'Large base');
+        $small = $this->baseUnit($root, null, 'Small base');
+
+        foreach (range(1, 10) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $large, $disease, $root);
+        }
+        $this->caseOn('2026-04-11', $small, $disease, $root);
+        $this->caseOn('2026-04-12', $small, $disease, $root);
+
+        $fixture = ['disease' => $disease, 'token' => $token];
+        $query = [
+            'zoom' => DiseaseMapService::ZOOM_SWITCH,
+            'from' => '1405/01/01',
+            'to' => '1405/01/31',
+            'unit_id' => $root->id,
+        ];
+
+        $visible = $this->mapFor($fixture, $query)->assertOk();
+
+        $byUnit = [];
+        foreach ($visible->json('features') as $feature) {
+            $byUnit[$feature['properties']['unit_id']] = $feature['properties'];
+        }
+
+        $this->assertSame(10, $byUnit[$large->id]['cases']);
+        $this->assertFalse($byUnit[$large->id]['suppressed']);
+        $this->assertNull($byUnit[$small->id]['cases']);
+        $this->assertTrue($byUnit[$small->id]['suppressed']);
+        $this->assertSame(0, $visible->json('meta.unmapped_cases'));
+        $this->assertFalse($visible->json('meta.unmapped_suppressed'));
+
+        // An empty viewport puts every marker's cases into unmapped; without
+        // the small-cell rule 12 - 10 would disclose the 2-case unit month.
+        $empty = $this->mapFor($fixture, $query + ['bbox' => '0,0,1,1'])->assertOk();
+
+        $this->assertSame([], $empty->json('features'));
+        $this->assertNull($empty->json('meta.unmapped_cases'));
+        $this->assertTrue($empty->json('meta.unmapped_suppressed'));
+    }
+
+    public function test_region_feature_suppresses_when_a_constituent_unit_has_a_small_month_cell(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $province = $this->region('province', null, $this->boundary($this->square(48, 36, 49, 37)));
+        $county = $this->region('county', $province, $this->boundary($this->square(48, 36, 48.5, 36.5)));
+
+        $large = $this->baseUnit($root, $county, 'Large base');
+        $small = $this->baseUnit($root, $county, 'Small base');
+
+        foreach (range(1, 10) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $large, $disease, $root);
+        }
+        $this->caseOn('2026-04-11', $small, $disease, $root);
+        $this->caseOn('2026-04-12', $small, $disease, $root);
+
+        DB::table('unit_populations')->insert([
+            'unit_id' => $large->id,
+            'year' => 2026,
+            'population' => 1000,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $response = $this->mapFor([
+            'disease' => $disease,
+            'token' => $token,
+        ], [
+            'zoom' => 8,
+            'from' => '1405/01/01',
+            'to' => '1405/01/31',
+            'unit_id' => $root->id,
+        ])->assertOk();
+
+        $features = $this->featuresByRegion($response);
+        $this->assertArrayHasKey($county->id, $features);
+
+        $props = $features[$county->id]['properties'];
+        $this->assertSame('county', $props['level']);
+        $this->assertNull($props['cases']);
+        $this->assertNull($props['rate']);
+        $this->assertNull($props['class']);
+        $this->assertTrue($props['suppressed']);
+        $this->assertSame(1000, $props['population']);
+        $this->assertSame([], $response->json('meta.breaks'));
+    }
+
+    public function test_province_fallback_suppresses_when_a_county_has_a_small_unit_month_cell(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $province = $this->region('province', null, $this->boundary($this->square(48, 36, 49, 37)));
+        // The county has no boundary, so the province must fall back to a
+        // single province polygon summing the county plus any direct units.
+        $county = $this->region('county', $province, null);
+
+        $large = $this->baseUnit($root, $county, 'Large base');
+        $small = $this->baseUnit($root, $county, 'Small base');
+
+        foreach (range(1, 10) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $large, $disease, $root);
+        }
+        $this->caseOn('2026-04-11', $small, $disease, $root);
+        $this->caseOn('2026-04-12', $small, $disease, $root);
+
+        DB::table('unit_populations')->insert([
+            'unit_id' => $large->id,
+            'year' => 2026,
+            'population' => 1000,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $response = $this->mapFor([
+            'disease' => $disease,
+            'token' => $token,
+        ], [
+            'zoom' => 8,
+            'from' => '1405/01/01',
+            'to' => '1405/01/31',
+            'unit_id' => $root->id,
+        ])->assertOk();
+
+        $features = $this->featuresByRegion($response);
+        $this->assertArrayHasKey($province->id, $features);
+        $this->assertArrayNotHasKey($county->id, $features);
+
+        $props = $features[$province->id]['properties'];
+        $this->assertSame('province', $props['level']);
+        $this->assertNull($props['cases']);
+        $this->assertNull($props['rate']);
+        $this->assertNull($props['class']);
+        $this->assertTrue($props['suppressed']);
+        $this->assertSame(1000, $props['population']);
+    }
+
+    public function test_region_unmapped_cases_suppress_when_a_dropped_province_contains_a_small_unit(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $province = $this->region('province', null, null);
+        $county = $this->region('county', $province, $this->boundary($this->square(48, 36, 48.5, 36.5)));
+        // The second county keeps the fallback path incomplete while the
+        // province itself has no boundary to draw on.
+        $this->region('county', $province, $this->boundary($this->square(48.5, 36, 49, 36.5)));
+
+        $large = $this->baseUnit($root, $county, 'Large base');
+        $small = $this->baseUnit($root, $county, 'Small base');
+
+        foreach (range(1, 10) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $large, $disease, $root);
+        }
+        $this->caseOn('2026-04-11', $small, $disease, $root);
+        $this->caseOn('2026-04-12', $small, $disease, $root);
+
+        $response = $this->mapFor([
+            'disease' => $disease,
+            'token' => $token,
+        ], [
+            'zoom' => 8,
+            'from' => '1405/01/01',
+            'to' => '1405/01/31',
+            'unit_id' => $root->id,
+        ])->assertOk();
+
+        $this->assertSame([], $response->json('features'));
+        $this->assertNull($response->json('meta.unmapped_cases'));
+        $this->assertTrue($response->json('meta.unmapped_suppressed'));
+    }
+
+    public function test_overlapping_time_windows_suppress_a_small_month_cell_in_stats(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $unit = $this->baseUnit($root, null, 'Unit U');
+
+        foreach (range(1, 10) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $unit, $disease, $root);
+        }
+        $this->caseOn('2026-05-01', $unit, $disease, $root);
+        $this->caseOn('2026-05-02', $unit, $disease, $root);
+
+        DB::table('unit_populations')->insert([
+            'unit_id' => $unit->id,
+            'year' => 2026,
+            'population' => 1000,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $statsUrl = "/api/gis/disease-stats?disease={$disease->id}&unit_id={$root->id}";
+
+        $both = $this->apiGet($statsUrl.'&from=1405/01/01&to=1405/02/31', $token)->assertOk();
+        $farvardin = $this->apiGet($statsUrl.'&from=1405/01/01&to=1405/01/31', $token)->assertOk();
+        $ordibehesht = $this->apiGet($statsUrl.'&from=1405/02/01&to=1405/02/31', $token)->assertOk();
+
+        $this->assertNull($both->json('cases'));
+        $this->assertNull($both->json('rate'));
+        $this->assertTrue($both->json('suppressed'));
+        $this->assertSame(1000, $both->json('population'));
+
+        $this->assertSame(10, $farvardin->json('cases'));
+        $this->assertEquals(100.0, $farvardin->json('rate'));
+        $this->assertFalse($farvardin->json('suppressed'));
+
+        $this->assertNull($ordibehesht->json('cases'));
+        $this->assertTrue($ordibehesht->json('suppressed'));
+    }
+
+    public function test_two_month_unit_marker_is_suppressed_by_a_small_month_cell(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+
+        $unit = $this->baseUnit($root, null, 'Unit U');
+
+        foreach (range(1, 10) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $unit, $disease, $root);
+        }
+        $this->caseOn('2026-05-01', $unit, $disease, $root);
+        $this->caseOn('2026-05-02', $unit, $disease, $root);
+
+        $fixture = ['disease' => $disease, 'token' => $token];
+        $farvardin = $this->mapFor($fixture, [
+            'zoom' => DiseaseMapService::ZOOM_SWITCH,
+            'from' => '1405/01/01',
+            'to' => '1405/01/31',
+            'unit_id' => $root->id,
+        ])->assertOk();
+        $both = $this->mapFor($fixture, [
+            'zoom' => DiseaseMapService::ZOOM_SWITCH,
+            'from' => '1405/01/01',
+            'to' => '1405/02/31',
+            'unit_id' => $root->id,
+        ])->assertOk();
+
+        $farvardinProps = collect($farvardin->json('features'))
+            ->firstWhere('id', 'unit:'.$unit->id)['properties'];
+        $bothProps = collect($both->json('features'))
+            ->firstWhere('id', 'unit:'.$unit->id)['properties'];
+
+        $this->assertSame(10, $farvardinProps['cases']);
+        $this->assertFalse($farvardinProps['suppressed']);
+        $this->assertNull($bothProps['cases']);
+        $this->assertTrue($bothProps['suppressed']);
+    }
+
+    public function test_healthy_unit_month_cells_keep_stats_map_and_unmapped_exact(): void
+    {
+        ['unit' => $root] = $this->createUserWithUnit(['map']);
+        $token = $this->tokenForUnit($root);
+        $disease = Disease::factory()->create();
+        $this->ensureUnitType(9, 'خانه بهداشت');
+        $this->ensureUnitType(1, 'ستاد');
+
+        $province = $this->region('province', null, $this->boundary($this->square(48, 36, 49, 37)));
+        $county = $this->region('county', $province, $this->boundary($this->square(48, 36, 48.5, 36.5)));
+
+        $large = $this->baseUnit($root, $county, 'Large base');
+        $zero = $this->baseUnit($root, $county, 'Zero base');
+
+        $nonBase = Unit::factory()->create([
+            'name' => 'Non-base',
+            'parent_id' => $root->id,
+            'region_id' => $county->id,
+            'unit_type_id' => 1,
+            'is_active' => true,
+        ]);
+        $unmapped = Unit::factory()->create([
+            'name' => 'No region',
+            'parent_id' => $root->id,
+            'region_id' => null,
+            'unit_type_id' => 1,
+            'is_active' => true,
+        ]);
+
+        foreach (range(1, 5) as $day) {
+            $this->caseOn(sprintf('2026-04-%02d', $day), $large, $disease, $root);
+            $this->caseOn(sprintf('2026-05-%02d', $day), $large, $disease, $root);
+            $this->caseOn(sprintf('2026-04-%02d', $day + 5), $nonBase, $disease, $root);
+            $this->caseOn(sprintf('2026-04-%02d', $day + 10), $unmapped, $disease, $root);
+        }
+
+        DB::table('unit_populations')->insert([
+            'unit_id' => $large->id,
+            'year' => 2026,
+            'population' => 1000,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $range = ['from' => '1405/01/01', 'to' => '1405/02/31', 'unit_id' => $root->id];
+
+        $stats = $this->apiGet(
+            "/api/gis/disease-stats?disease={$disease->id}&from=1405/01/01&to=1405/02/31&unit_id={$root->id}",
+            $token
+        )->assertOk();
+
+        $this->assertSame(20, $stats->json('cases'));
+        $this->assertSame(1000, $stats->json('population'));
+        $this->assertEquals(200.0, $stats->json('rate'));
+        $this->assertFalse($stats->json('suppressed'));
+
+        $fixture = ['disease' => $disease, 'token' => $token];
+
+        $unitMap = $this->mapFor($fixture, ['zoom' => DiseaseMapService::ZOOM_SWITCH] + $range)->assertOk();
+
+        $byUnit = [];
+        foreach ($unitMap->json('features') as $feature) {
+            $byUnit[$feature['properties']['unit_id']] = $feature['properties'];
+        }
+
+        $this->assertSame(10, $byUnit[$large->id]['cases']);
+        $this->assertFalse($byUnit[$large->id]['suppressed']);
+        $this->assertSame(0, $byUnit[$zero->id]['cases']);
+        $this->assertFalse($byUnit[$zero->id]['suppressed']);
+        $this->assertSame(10, $unitMap->json('meta.unmapped_cases'));
+        $this->assertFalse($unitMap->json('meta.unmapped_suppressed'));
+
+        $regionMap = $this->mapFor($fixture, ['zoom' => 8] + $range)->assertOk();
+        $features = $this->featuresByRegion($regionMap);
+        $props = $features[$county->id]['properties'];
+
+        $this->assertSame(15, $props['cases']);
+        $this->assertSame(1000, $props['population']);
+        $this->assertEquals(150.0, $props['rate']);
+        $this->assertNotNull($props['class']);
+        $this->assertFalse($props['suppressed']);
+        $this->assertSame(5, $regionMap->json('meta.unmapped_cases'));
+        $this->assertFalse($regionMap->json('meta.unmapped_suppressed'));
     }
 }

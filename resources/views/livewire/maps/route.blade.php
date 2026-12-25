@@ -2,18 +2,32 @@
 
 use Livewire\Component;
 
-return new class extends Component {
+return new class extends Component
+{
+    /**
+     * Issue #2347 (F-7): route middleware runs only on the full page load, not
+     * on `/livewire/update`. `boot()` re-authorizes on mount AND hydrate.
+     */
+    public function boot(): void
+    {
+        $this->authorize('map');
+    }
+
     public bool $showHelpModal = false;
 
     public string $map_tile_template;
+
     public string $routing_url;
+
     public string $waypoint1;
+
     public string $waypoint2;
 
     public function mount(): void
     {
-        $this->map_tile_template = config('map.tile_url_template', 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png');
-        $this->routing_url = config('map.routing_url', 'http://127.0.0.1:5000');
+        // #2194: both URLs are composed in config/map.php from the shared Gateway.
+        $this->map_tile_template = (string) config('map.tile_url_template');
+        $this->routing_url = (string) config('map.routing_url');
         $this->waypoint1 = '36.149617, 49.217189';
         $this->waypoint2 = '36.146862, 49.229586';
     }

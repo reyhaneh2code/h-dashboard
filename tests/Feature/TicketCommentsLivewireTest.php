@@ -57,7 +57,7 @@ class TicketCommentsLivewireTest extends TestCase
         ]);
         $this->user = User::create(['n_code' => $nCode, 'password' => Hash::make('password')]);
         $this->user->units()->attach($this->unit->id, ['role' => 'staff', 'is_primary' => true]);
-        $this->user->givePermissionTo('create_ticket');
+        $this->user->givePermissionTo(['create_ticket', 'view_assigned_tickets']);
         Session::put('current_unit_id', $this->unit->id);
         $this->actingAs($this->user);
 
@@ -74,6 +74,16 @@ class TicketCommentsLivewireTest extends TestCase
     {
         Livewire::test('tickets.ticket-comments')
             ->assertOk();
+    }
+
+    public function test_modal_header_localizes_ticket_status(): void
+    {
+        $this->ticket->update(['status' => 'accepted']);
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->assertSee('در حال پیگیری')
+            ->assertDontSeeText('accepted');
     }
 
     public function test_can_add_comment_via_livewire(): void
@@ -358,6 +368,65 @@ class TicketCommentsLivewireTest extends TestCase
             ->assertForbidden();
 
         $this->assertDatabaseMissing('ticket_comments', ['body' => 'پاسخ بدون مجوز']);
+    }
+
+    // ─── #2347 (F-6): affordances match who can actually submit ──────────────
+
+    public function test_comment_form_and_reply_actions_are_hidden_without_create_ticket(): void
+    {
+        $parent = $this->makeComment('والد-بدون-مجوز');
+        $this->actingAs($this->makeUserInUnit(['view_assigned_tickets']));
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->assertSee('شما مجوز ثبت کامنت و پاسخ را ندارید.')
+            ->assertDontSee('نظر خود را بنویسید...')
+            ->assertDontSee('wire:click="addComment', false)
+            ->assertDontSee('wire:click="startReply', false)
+            ->assertSee('والد-بدون-مجوز');
+    }
+
+    public function test_comment_form_and_reply_actions_render_for_create_ticket_holder_on_open_ticket(): void
+    {
+        $parent = $this->makeComment('والد-مجاز');
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->assertSee('نظر خود را بنویسید...')
+            ->assertSee('wire:click="addComment', false)
+            ->assertSee('wire:click="startReply('.$parent->id.')"', false)
+            ->assertDontSee('شما مجوز ثبت کامنت و پاسخ را ندارید.');
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: bool}>
+     */
+    public static function closedTicketStatesProvider(): array
+    {
+        return [
+            'completed' => ['completed', false],
+            'rejected' => ['rejected', false],
+            'archived with open status' => ['accepted', true],
+        ];
+    }
+
+    #[DataProvider('closedTicketStatesProvider')]
+    public function test_comment_form_and_reply_actions_are_hidden_on_closed_ticket(string $status, bool $archived): void
+    {
+        $parent = $this->makeComment('والد-تیکت-بسته');
+        $this->ticket->update([
+            'status' => $status,
+            'accepted_at' => $status === 'accepted' ? now() : null,
+            'archived_at' => $archived ? now() : null,
+        ]);
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->assertSee('این تیکت بسته است و امکان ثبت کامنت وجود ندارد.')
+            ->assertDontSee('نظر خود را بنویسید...')
+            ->assertDontSee('wire:click="addComment', false)
+            ->assertDontSee('wire:click="startReply', false)
+            ->assertSee('والد-تیکت-بسته');
     }
 
     // #1662/#1632: the modal is already open and the permission is taken away;
@@ -720,6 +789,74 @@ class TicketCommentsLivewireTest extends TestCase
 
         $this->assertSame(1, $component->get('comments')->currentPage());
         $component->assertSee('کامنت-تازه-صفحه-اول');
+    }
+
+    // ─── #2284: closed tickets are immutable for the web comment thread ─────
+
+    public function test_add_comment_is_refused_on_a_closed_ticket(): void
+    {
+        $this->ticket->update(['status' => 'completed', 'completed_at' => now()]);
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->set('body', 'کامنت روی تیکت بسته')
+            ->call('addComment')
+            ->assertHasErrors(['body']);
+
+        $this->assertDatabaseMissing('ticket_comments', [
+            'ticket_id' => $this->ticket->id,
+            'body' => 'کامنت روی تیکت بسته',
+        ]);
+    }
+
+    public function test_add_reply_is_refused_on_a_closed_ticket(): void
+    {
+        $parent = $this->makeComment('والد');
+        $this->ticket->update(['status' => 'completed', 'completed_at' => now()]);
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->call('startReply', $parent->id)
+            ->set('replyBody', 'پاسخ روی تیکت بسته')
+            ->call('addReply', $parent->id)
+            ->assertHasErrors(['replyBody']);
+
+        $this->assertDatabaseMissing('ticket_comments', [
+            'ticket_id' => $this->ticket->id,
+            'parent_id' => $parent->id,
+            'body' => 'پاسخ روی تیکت بسته',
+        ]);
+    }
+
+    public function test_save_edit_is_refused_on_a_closed_ticket(): void
+    {
+        $comment = $this->makeComment('قبل از بستن');
+        $this->ticket->update(['status' => 'completed', 'completed_at' => now()]);
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->call('startEdit', $comment->id)
+            ->set('editBody', 'بعد از بستن')
+            ->call('saveEdit')
+            ->assertHasErrors(['editBody']);
+
+        $this->assertDatabaseHas('ticket_comments', [
+            'id' => $comment->id,
+            'body' => 'قبل از بستن',
+        ]);
+    }
+
+    public function test_delete_comment_is_refused_on_a_closed_ticket(): void
+    {
+        $comment = $this->makeComment('حذف روی تیکت بسته');
+        $this->ticket->update(['status' => 'completed', 'completed_at' => now()]);
+
+        Livewire::test('tickets.ticket-comments')
+            ->call('openForTicket', $this->ticket->id)
+            ->call('deleteComment', $comment->id)
+            ->assertHasErrors(['body']);
+
+        $this->assertNotSoftDeleted('ticket_comments', ['id' => $comment->id]);
     }
 
     /**

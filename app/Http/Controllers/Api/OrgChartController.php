@@ -7,6 +7,7 @@ use App\Http\Requests\UnitScopedRequest;
 use App\Models\Unit;
 use App\Rules\PerPage;
 use App\Services\CacheInvalidationServiceInterface;
+use App\Support\ApiError;
 use App\Support\ScopeCacheKey;
 use App\Support\UnitAncestry;
 use Illuminate\Http\JsonResponse;
@@ -18,6 +19,8 @@ class OrgChartController extends Controller
 {
     /**
      * GET /api/hr/org-chart — full org tree with personnel counts per unit.
+     *
+     * @response array{data: list<array{id: int, name: string, parent_id: int|null, personnel_count: int, children: array<int, array<string, mixed>>}>}
      */
     public function orgChart(UnitScopedRequest $request): JsonResponse
     {
@@ -99,6 +102,8 @@ class OrgChartController extends Controller
     /**
      * GET /api/hr/org-chart/expandable — expandable org chart with initial_limit.
      * Returns first N root units; children loaded on-demand via loadSubtree.
+     *
+     * @response array{data: list<array{id: int, name: string, parent_id: int|null, unit_type: string|null, personnel_count: int, has_children: bool, level: int}>, meta: array{initial_limit: int}}
      */
     public function orgChartExpandable(UnitScopedRequest $request): JsonResponse
     {
@@ -144,13 +149,16 @@ class OrgChartController extends Controller
 
     /**
      * GET /api/hr/org-chart/subtree/{unitId} — load entire subtree for a unit.
+     *
+     * @response array{data: list<array{id: int, name: string, parent_id: int|null, unit_type: string|null, personnel_count: int, has_children: bool, children: array<int, array<string, mixed>>}>}
      */
     public function loadSubtree(UnitScopedRequest $request, int $unitId): JsonResponse
     {
         $accessibleIds = $request->accessibleIds();
 
         if (! in_array($unitId, $accessibleIds)) {
-            return response()->json(['message' => 'Unit not accessible.'], 403);
+            // Read path: out-of-scope is a generic 404 (#2287).
+            return ApiError::notFound();
         }
 
         $scopeHash = ScopeCacheKey::hash($accessibleIds);
